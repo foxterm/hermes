@@ -79,7 +79,7 @@ struct CompileJSOptions {
   /// If true, debugging information will be generated in the bytecode.
   bool debug{false};
   /// Enable ES6 block scoping support.
-  bool enableES6BlockScoping{false};
+  bool enableES6BlockScoping{true};
   /// Enable async generators support.
   bool enableAsyncGenerators{false};
 };

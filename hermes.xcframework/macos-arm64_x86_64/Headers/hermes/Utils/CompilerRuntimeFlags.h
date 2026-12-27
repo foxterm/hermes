@@ -52,7 +52,7 @@ struct CompilerRuntimeFlags {
 
   llvh::cl::opt<bool> ES6BlockScoping{
       "Xes6-block-scoping",
-      llvh::cl::init(false),
+      llvh::cl::init(true),
       llvh::cl::desc("Enable support for ES6 block scoping"),
       llvh::cl::Hidden};
 

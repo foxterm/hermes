@@ -77,7 +77,7 @@ using ThreadRunner = std::function<void(std::function<void()>)>;
   F(constexpr, bool, ES6Proxy, true)                                   \
                                                                        \
   /* Support for ES6 block scoping. */                                 \
-  F(constexpr, bool, ES6BlockScoping, false)                           \
+  F(constexpr, bool, ES6BlockScoping, true)                           \
                                                                        \
   /* Support for async generators in eval. */                          \
   F(constexpr, bool, EnableAsyncGenerators, false)                     \
@@ -169,7 +169,7 @@ using ThreadRunner = std::function<void(std::function<void()>)>;
   F(constexpr, bool, DirectBCGen, false)                               \
                                                                        \
   /* Whether to enable TDZ checks for let/const. */                    \
-  F(constexpr, bool, EnableTDZ, false)                                 \
+  F(constexpr, bool, EnableTDZ, true)                                 \
                                                                        \
   /* Whether eval(), Function(), and default N-API run_script use */   \
   /* Direct AST-to-HBC when HERMES_ENABLE_DIRECT_BCGEN is enabled. */  \

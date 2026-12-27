@@ -33,7 +33,7 @@ struct CodeGenerationSettings {
   /// Increase compliance with test262 by moving some checks to runtime.
   bool test262{false};
   /// Whether we should emit TDZ checks.
-  bool enableTDZ{false};
+  bool enableTDZ{true};
   /// Whether we should emit fast (non-compliant) array destructuring.
   bool enableFastDestructure{false};
   /// Dump register liveness intervals.

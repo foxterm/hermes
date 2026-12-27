@@ -67,9 +67,9 @@ struct CompileFlags {
   /// Enable generators.
   bool enableGenerator{true};
   /// Enable ES6 block scoping support
-  bool enableES6BlockScoping{false};
+  bool enableES6BlockScoping{true};
   /// Enable Temporal Dead Zone (TDZ) checking for let/const.
-  bool enableTDZ{false};
+  bool enableTDZ{true};
   /// Enable async generators support
   bool enableAsyncGenerators{false};
   /// Enable TypeScript support.
