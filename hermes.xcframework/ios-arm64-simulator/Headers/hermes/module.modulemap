@@ -1,5 +1,5 @@
 module hermes {
-    umbrella header "hermes.h"
+    header "hermes.h"
     export *
     requires cplusplus
 }
