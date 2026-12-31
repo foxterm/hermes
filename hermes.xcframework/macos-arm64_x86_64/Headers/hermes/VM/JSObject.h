@@ -20,6 +20,8 @@
 #include "hermes/VM/VTable.h"
 #include "hermes/VM/sh_config.h"
 
+#include <vector>
+
 namespace hermes {
 namespace vm {
 
@@ -157,12 +159,38 @@ HERMES_VM__DECLARE_FLAGS_CLASS(PropOpFlags, HERMES_VM__LIST_PropOpFlags);
 
 HERMES_VM__DECLARE_FLAGS_CLASS(OwnKeysFlags, HERMES_VM__LIST_OwnKeysFlags);
 
+/// What ObjectVTable::setExistingOwnIndexed() did.
+enum class SetExistingResult : uint8_t {
+  /// Nothing: there is no such element.
+  Absent,
+  /// Nothing: all elements are read-only, as those of a frozen array or a
+  /// String.
+  ReadOnly,
+  /// Nothing: the caller has to do a full assignment. This element of a sparse
+  /// array is read-only or an accessor, or a typed array has no such element,
+  /// in which case its prototypes must not see the assignment.
+  Restricted,
+  /// The assignment is complete. The element has the new value, unless the
+  /// conversion of the value detached the buffer of a typed array.
+  Done,
+};
+
+/// The default of ObjectVTable::setExistingOwnIndexed(), which uses
+/// haveOwnIndexed() and setOwnIndexed().
+CallResult<SetExistingResult> defaultSetExistingOwnIndexed(
+    Handle<JSObject> selfHandle,
+    Runtime &runtime,
+    uint32_t index,
+    Handle<> value);
+
 // Any method that could potentially invoke the garbage collector, directly or
 // in-directly, cannot use a direct 'self' pointer and must instead use
 // Handle<JSObject>.
 
 struct ObjectVTable : public VTable {
   /// \return the range of indexes (end-exclusive) stored in indexed storage.
+  ///   An array in sparse mode returns the range of all indexes, unless it has
+  ///   no elements.
   std::pair<uint32_t, uint32_t> (
       *getOwnIndexedRange)(JSObject *self, PointerBase &runtime);
 
@@ -172,8 +200,9 @@ struct ObjectVTable : public VTable {
 
   /// Check whether property with index \p index exists in indexed storage and
   /// extract its \c PropertyFlags (if necessary checking whether the object is
-  /// frozen or sealed). Only the \c enumerable, \c writable and
-  /// \c configurable flags must be set in the result.
+  /// frozen or sealed). Only the \c enumerable, \c writable, \c configurable
+  /// and \c accessor flags may be set in the result. Only an array in sparse
+  /// mode has accessor elements.
   /// \return PropertyFlags if the property exists.
   OptValue<PropertyFlags> (*getOwnIndexedPropertyFlags)(
       JSObject *self,
@@ -182,7 +211,10 @@ struct ObjectVTable : public VTable {
 
   /// Obtain an element from the "indexed storage" of this object. The storage
   /// itself is implementation dependent.
-  /// \return the value of the element or "empty" if there is no such element.
+  /// \return the value of the element, or "empty" if there is no such element
+  ///   or it is an accessor. Only an array in sparse mode has accessor
+  ///   elements, and \c getOwnIndexedAccessor() returns one. A typed array
+  ///   returns undefined, and not "empty", for an index out of its range.
   HermesValue (*getOwnIndexed)(
       PseudoHandle<JSObject> self,
       Runtime &runtime,
@@ -200,7 +232,7 @@ struct ObjectVTable : public VTable {
   ///     a default value will be stored instead, but the write will succeed
   ///     (unless there was an exception when converting).
   /// \return true if the write succeeded, false if it was ignored because
-  ///   the element is read-only, or exception status.
+  ///   the element is read-only or an accessor, or exception status.
   CallResult<bool> (*setOwnIndexed)(
       Handle<JSObject> selfHandle,
       Runtime &runtime,
@@ -213,7 +245,8 @@ struct ObjectVTable : public VTable {
   /// perform that check at all.
   /// \return 'true' if the element was successfully deleted, or if it was
   ///     outside of the storage range. 'false' if this storage doesn't support
-  ///     "holes"/deletion (e.g. typed arrays) or if the element is read-only.
+  ///     "holes"/deletion (e.g. typed arrays) or if the element is not
+  ///     configurable.
   bool (*deleteOwnIndexed)(
       Handle<JSObject> selfHandle,
       Runtime &runtime,
@@ -233,6 +266,15 @@ struct ObjectVTable : public VTable {
       JSObject *self,
       Runtime &runtime,
       CheckAllOwnIndexedMode mode);
+
+  /// Assign to an element in the "indexed storage" of this object if it exists.
+  /// This is for the kinds of objects that can do that in fewer steps than with
+  /// haveOwnIndexed() and setOwnIndexed(), which the default calls.
+  CallResult<SetExistingResult> (*setExistingOwnIndexed)(
+      Handle<JSObject> selfHandle,
+      Runtime &runtime,
+      uint32_t index,
+      Handle<> value) = defaultSetExistingOwnIndexed;
 };
 
 /// This is the basic JavaScript Object class. All programmer-visible classes in
@@ -246,12 +288,14 @@ struct ObjectVTable : public VTable {
 /// uint32_t index. If "indexed storage" is available, Object will use it when
 /// possible.
 ///
-/// If indexed storage is available, but a numeric property with unusual flags
-/// defined (e.g. non-enumerable, non-writable, etc), then the indexed storage
-/// has to be "shadowed" by a named property. If at least one such property
-/// exists, all indexed accesses must first check for a named property with the
-/// same name. It comes with a significant cost, but fortunately such accesses
-/// should be extremely rare.
+/// If indexed storage is available, but cannot hold a new numeric property,
+/// because its index is outside of a String, then it becomes a named property.
+/// If at least one such property exists, all indexed accesses must first check
+/// for a named property with the same name. It comes with a significant cost,
+/// but fortunately such accesses should be extremely rare. Arrays and Arguments
+/// objects never do this: their indexed storage holds elements with any index
+/// and any flags (see ArrayImpl). Neither do typed arrays, which refuse all
+/// other numeric indices.
 ///
 /// All methods for accessing and manipulating properties are split into two
 /// symmetrical groups: "named" and "computed".
@@ -276,6 +320,9 @@ class JSObject : public GCCell {
   friend void JSObjectBuildMeta(const GCCell *cell, Metadata::Builder &mb);
   /// Runtime needs setEmptyClassUnsafe to bootstrap Object.prototype.
   friend class Runtime;
+  /// BuiltinObjectScope brackets the construction of a built-in object with
+  /// beginBuiltinConstruction and endBuiltinConstruction.
+  friend class BuiltinObjectScope;
 
  protected:
   /// Flags affecting the entire object.
@@ -307,6 +354,9 @@ class JSObject : public GCCell {
             needsBarriers),
         propStorage_(nullptr) {
     assert(
+        !clazz->isSingleOwner() &&
+        "a single-owner class cannot be given to another object");
+    assert(
         parent == clazz->getObjectParentGCPtr().get(runtime) &&
         "creation failed");
     // Direct property slots are initialized by initDirectPropStorage.
@@ -324,6 +374,9 @@ class JSObject : public GCCell {
             runtime.getHeap(),
             needsBarriers),
         propStorage_(nullptr) {
+    assert(
+        !clazz->isSingleOwner() &&
+        "a single-owner class cannot be given to another object");
     assert(
         *parent == clazz->getObjectParentGCPtr().get(runtime) &&
         "creation failed");
@@ -449,6 +502,13 @@ class JSObject : public GCCell {
   /// in the runtime.
   static void setCachedUsingEpoch(Handle<JSObject> self, Runtime &runtime);
 
+  /// Mark this object so any change to its hidden class or parent notifies
+  /// Runtime::onWatchedObjectChanged() (used by builtin prototype protectors).
+  /// Also sets isCachedUsingEpoch(), materializes lazy objects, and may
+  /// allocate. Does nothing for typed objects, whose class and parent never
+  /// change.
+  static void setWatchedByRuntime(Handle<JSObject> self, Runtime &runtime);
+
   /// \return true if this object's HiddenClass is marked as being cached using
   /// the epoch mechanism.
   bool isCachedUsingEpoch(PointerBase &pb) const {
@@ -462,11 +522,24 @@ class JSObject : public GCCell {
     return flags_.bits & flags.bits;
   }
 
-  /// \return true if this object has fast indexed storage, meaning no property
-  ///   checks need to be made when reading an indexed value.
+  /// \return true if this object has fast indexed storage: the indexed storage
+  ///   holds only plain data properties whose attributes the class determines,
+  ///   so a value read from it is the property value and a write needs only
+  ///   the frozen check. (The characters of a String are always read-only.)
   bool hasFastIndexProperties(PointerBase &pb) const {
-    auto *clazz = getClass(pb);
-    return clazz->hasIndexedStorage() && !clazz->getHasIndexLikeProperties();
+    ClassFlags excluded{};
+    excluded.hasIndexLikeProperties = 1;
+    excluded.sparseIndexed = 1;
+    return hasIndexedStorageWithout(pb, excluded);
+  }
+
+  /// \return true if an array-index key of this object is answered by the
+  ///   ObjectVTable indexed methods alone: it has indexed storage, and no
+  ///   named property can have that name.
+  bool indexedStorageIsAuthoritative(PointerBase &pb) const {
+    ClassFlags excluded{};
+    excluded.hasIndexLikeProperties = 1;
+    return hasIndexedStorageWithout(pb, excluded);
   }
 
   /// \return the `__proto__` internal property, which may be nullptr.
@@ -497,6 +570,11 @@ class JSObject : public GCCell {
   /// \return the hidden class of this object.
   const GCPointer<HiddenClass> &getClassGCPtr() const {
     return clazzDoNotAccessDirectly_;
+  }
+
+  /// \return the indirect property storage, or nullptr if there is none.
+  PropStorage *getPropStorageForTest(PointerBase &base) const {
+    return propStorage_.get(base);
   }
 
   /// Update the hidden class of this object to \p clazz. This does not allocate
@@ -906,6 +984,8 @@ class JSObject : public GCCell {
   /// IMPORTANT: This is unsafe because the caller must ensure \p name will NOT
   /// be freed within the lifetime of \p desc - typically by ensuring \p name
   /// is stored in the string table of the bytecode.
+  /// The search ends at a typed array if \p name is a numeric index, and sets
+  /// \c desc.flags.endsAtTypedArray if it is not a valid one.
   /// \return the object instance containing the property, or nullptr.
   static JSObject *getNamedDescriptorUnsafe(
       Handle<JSObject> selfHandle,
@@ -920,7 +1000,9 @@ class JSObject : public GCCell {
   /// \param[out] propObj it is set to the object in the prototype chain
   ///   containing the property, or \c null if we didn't find the property.
   /// \param[out] desc if the property was found, set to the property
-  ///   descriptor.
+  ///   descriptor. If the search ended at a typed array because the name is a
+  ///   numeric index, but not a valid one, only \c flags.endsAtTypedArray is
+  ///   set.
   static ExecutionStatus getComputedPrimitiveDescriptor(
       Handle<JSObject> selfHandle,
       Runtime &runtime,
@@ -973,8 +1055,12 @@ class JSObject : public GCCell {
       PropOpFlags opFlags = PropOpFlags(),
       ReadPropertyCacheEntry *cacheEntry = nullptr);
 
-  // getNamedOrIndexed accesses a property with a SymbolIDs which may be
-  // index-like.
+  /// getNamedOrIndexed accesses a property with a SymbolID which may be
+  /// index-like. On an object with indexed storage or a Proxy, an index-like
+  /// \p name is looked up as \c getComputed_RJS looks up the number.
+  /// On any other object, this does not find the elements of the arrays on its
+  /// prototype chain. The same goes for \c hasNamedOrIndexed and
+  /// \c putNamedOrIndexed, which does not call the setter of such an element.
   static CallResult<PseudoHandle<>> getNamedOrIndexed(
       Handle<JSObject> selfHandle,
       Runtime &runtime,
@@ -987,6 +1073,19 @@ class JSObject : public GCCell {
       Handle<JSObject> selfHandle,
       Runtime &runtime,
       Handle<> nameValHandle);
+
+  /// Read an element for which \c getOwnIndexed() is empty: call its getter if
+  /// it is an accessor, or else continue with the prototype. This is a part of
+  /// \c getComputedWithReceiver_RJS, out of line so that other keys and objects
+  /// do not pay for it.
+  /// \pre \c indexedStorageIsAuthoritative().
+  /// \param nameValHandle the array index, as a number value.
+  LLVM_ATTRIBUTE_NOINLINE
+  static CallResult<PseudoHandle<>> getIndexWithoutValue_RJS(
+      Handle<JSObject> selfHandle,
+      Runtime &runtime,
+      Handle<> nameValHandle,
+      Handle<> receiver);
 
   /// getComputed accesses a property with an arbitrary object key and
   /// receiver value.
@@ -1004,8 +1103,8 @@ class JSObject : public GCCell {
   hasNamed(Handle<JSObject> selfHandle, Runtime &runtime, SymbolID name);
 
   /// hasNamedOrIndexed checks existence of a property for a SymbolID which may
-  /// be index-like. On an object with indexed storage, an index-like \p name is
-  /// looked up as \c hasComputed looks up the number.
+  /// be index-like. On an object with indexed storage or a Proxy, an index-like
+  /// \p name is looked up as \c hasComputed looks up the number.
   static CallResult<bool> hasNamedOrIndexed(
       Handle<JSObject> selfHandle,
       Runtime &runtime,
@@ -1043,6 +1142,8 @@ class JSObject : public GCCell {
       WritePropertyCacheEntry *cacheEntry = nullptr);
 
   /// putNamedOrIndexed sets a property with a SymbolID which may be index-like.
+  /// On an object with indexed storage or a Proxy, a property with an
+  /// index-like \p name is set as \c putComputed_RJS sets the number.
   static CallResult<bool> putNamedOrIndexed(
       Handle<JSObject> selfHandle,
       Runtime &runtime,
@@ -1068,6 +1169,22 @@ class JSObject : public GCCell {
       Handle<> receiver,
       PropOpFlags opFlags = PropOpFlags());
 
+  /// The part of \c putComputedWithReceiver_RJS for an element \p arrayIndex
+  /// that \p selfHandle, which is the receiver too, does not have. No named
+  /// property can have the index either, so the search starts with the
+  /// prototype. This is out of line so that other keys and objects do not pay
+  /// for it.
+  /// \pre \c indexedStorageIsAuthoritative().
+  /// \param nameValHandle \p arrayIndex as a number value.
+  LLVM_ATTRIBUTE_NOINLINE
+  static CallResult<bool> putAbsentElement_RJS(
+      Handle<JSObject> selfHandle,
+      Runtime &runtime,
+      uint32_t arrayIndex,
+      Handle<> nameValHandle,
+      Handle<> valueHandle,
+      PropOpFlags opFlags);
+
   /// ES5.1 8.12.7.
   static CallResult<bool> deleteNamed(
       Handle<JSObject> selfHandle,
@@ -1075,8 +1192,8 @@ class JSObject : public GCCell {
       SymbolID name,
       PropOpFlags opFlags = PropOpFlags());
   /// deleteNamedOrIndexed deletes a property for a SymbolID which may be
-  /// index-like. On an object with indexed storage, an index-like \p name is
-  /// deleted as \c deleteComputed deletes the number.
+  /// index-like. On an object with indexed storage or a Proxy, an index-like
+  /// \p name is deleted as \c deleteComputed deletes the number.
   static CallResult<bool> deleteNamedOrIndexed(
       Handle<JSObject> selfHandle,
       Runtime &runtime,
@@ -1108,6 +1225,16 @@ class JSObject : public GCCell {
       uint32_t index,
       Handle<> value) {
     return selfHandle->getVT()->setOwnIndexed(
+        selfHandle, runtime, index, value);
+  }
+
+  /// Calls ObjectVTable::setExistingOwnIndexed.
+  static CallResult<SetExistingResult> setExistingOwnIndexed(
+      Handle<JSObject> selfHandle,
+      Runtime &runtime,
+      uint32_t index,
+      Handle<> value) {
+    return selfHandle->getVT()->setExistingOwnIndexed(
         selfHandle, runtime, index, value);
   }
 
@@ -1164,6 +1291,29 @@ class JSObject : public GCCell {
         selfHandle, runtime, name, dpFlags, valueOrAccessor, opFlags);
   }
 
+  /// \return the flags of a new property defined with \p dpFlags: what
+  /// \p dpFlags does not set is false.
+  static inline PropertyFlags newPropertyFlags(DefinePropertyFlags dpFlags);
+
+  /// Add a property to a built-in object under construction in a
+  /// BuiltinObjectScope, without the checks and the growth of
+  /// \c defineOwnProperty. Aborts if the property map or the slot storage has
+  /// no room, which means that the count given to the scope is too small.
+  /// Allocates only to encode a number that has to be boxed.
+  /// \param valueOrAccessor the value of the new property, or, if
+  ///   \p propertyFlags has accessor set, a \c PropertyAccessor.
+  /// \pre a scope is open on \p selfHandle, and the object is extensible.
+  /// \pre \p name is not a property of the object and is not index-like.
+  /// \pre the count given to the scope has room for the descriptor of each
+  ///   property deleted from the object inside the scope: a deleted property
+  ///   keeps its descriptor until the map is rebuilt.
+  static void addBuiltinProperty(
+      Handle<JSObject> selfHandle,
+      Runtime &runtime,
+      SymbolID name,
+      PropertyFlags propertyFlags,
+      Handle<> valueOrAccessor);
+
   /// Same as \c defineOwnProperty, except the name can be a valid array index.
   /// Prefer \c defineOwnProperty and \c defineOwnComputedPrimitive instead.
   static CallResult<bool> defineOwnPropertyInternal(
@@ -1186,7 +1336,8 @@ class JSObject : public GCCell {
   /// control over the properties in the object (and the prototype chain
   /// doesn't matter).
   /// Don't call this function if you know the \p name is index-like, and the
-  /// \p selfHandle has indexedStorage, or it'll lose its fast indexed property.
+  /// \p selfHandle has indexedStorage. An array asserts that this does not
+  /// happen, because its elements are never named properties.
   ///
   /// \param propertyFlags the actual, final, value of \c PropertyFlags that
   ///   will be stored in the property descriptor.
@@ -1469,6 +1620,28 @@ class JSObject : public GCCell {
     return static_cast<const ObjectVTable *>(GCCell::getVT());
   }
 
+  /// \return true if the class has the indexedStorage flag and none of the
+  ///   flags set in \p excluded. The flags word is read once and tested with
+  ///   one mask.
+  bool hasIndexedStorageWithout(PointerBase &pb, ClassFlags excluded) const {
+    ClassFlags expected{};
+    expected.indexedStorage = 1;
+    const uint32_t mask = excluded._flags | expected._flags;
+    return (getClass(pb)->getFlags()._flags & mask) == expected._flags;
+  }
+
+  /// \return true if the named operations of this object may miss a property
+  ///   whose name is an array index, so that it needs the computed ones: the
+  ///   object has indexed storage, or it is a Proxy, whose target may have it.
+  ///   This is a single mask test.
+  bool hasIndexedStorageOrIsProxy(PointerBase &pb) const {
+    ClassFlags mask{};
+    mask.indexedStorage = 1;
+    mask.proxyObject = 1;
+    return getClass(pb)->getFlags()._flags & mask._flags;
+  }
+
+ protected:
   /// Update the hidden class of this object to \p clazz.
   /// This does not allocate indirect property storage, it is an internal API.
   /// \param clazz the new class, must not be null.
@@ -1481,10 +1654,14 @@ class JSObject : public GCCell {
     // in the parent chain that would prevent adding the property to the cached
     // HiddenClass.
     // We must break the cache, so increment the epoch.
-    if (LLVM_UNLIKELY(isCachedUsingEpoch(runtime)))
+    if (LLVM_UNLIKELY(clazz->getIsCachedUsingEpoch())) {
       runtime.incParentCacheEpoch();
+      if (LLVM_UNLIKELY(clazz->getWatchedByRuntime()))
+        runtime.onWatchedObjectChanged();
+    }
   }
 
+ private:
   /// Replace the class of \p self with \p clazz without going through a
   /// transition.
   /// SAFETY: \p self must have no properties, and \p clazz must have no
@@ -1494,11 +1671,11 @@ class JSObject : public GCCell {
   setEmptyClassUnsafe(JSObject *self, Runtime &runtime, HiddenClass *clazz);
 
   /// Update the hidden class of this object to \p clazz,
-  /// but ignore the parent cache epoch.
+  /// ignoring the parent cache epoch and runtime watched-object notifications.
   /// SAFETY: this function must only be used when we know that the
-  /// class change doesn't introduce any setter/readonly properties that require
-  /// incrementing the epoch, for example just setting the isCachedUsingEpoch
-  /// flag on the HiddenClass.
+  /// class change doesn't introduce any setter/readonly properties or alter
+  /// any runtime-watched invariants (e.g. just setting isCachedUsingEpoch or
+  /// watchedByRuntime on the HiddenClass).
   /// This does not allocate indirect property storage, it is an internal API.
   ///
   /// \param clazz the new class, must not be null.
@@ -1508,6 +1685,11 @@ class JSObject : public GCCell {
         clazz->getNumProperties() ==
             clazzDoNotAccessDirectly_.getNonNull(runtime)->getNumProperties() &&
         "Do not change the number of properties without incrementing the epoch");
+    assert(
+        (!clazzDoNotAccessDirectly_.getNonNull(runtime)
+              ->getWatchedByRuntime() ||
+         clazz->getWatchedByRuntime()) &&
+        "Do not clear watchedByRuntime without notifying runtime");
     clazzDoNotAccessDirectly_.setNonNull(runtime, clazz, runtime.getHeap());
   }
 
@@ -1517,6 +1699,31 @@ class JSObject : public GCCell {
   template <typename F>
   static void
   replaceClass(Handle<JSObject> selfHandle, Runtime &runtime, F &&f);
+
+  /// Prepare \p selfHandle for the addition of \p count properties: initialize
+  /// it if it is lazy, make it a cacheable dictionary whose property map has
+  /// room for the total, and give it indirect storage with that room. The
+  /// class it had stays usable by other objects.
+  /// \pre the class of \p selfHandle is not a dictionary, typed or
+  ///   single-owner, and \p selfHandle is not a proxy or a host object.
+  /// \pre the indirect property storage of \p selfHandle, if any, holds at most
+  ///   total - DIRECT_PROPERTY_SLOTS elements, where total is the property
+  ///   count of its class plus \p count. An object created with an explicit
+  ///   property count larger than that breaks this.
+  /// \return the property count of the object's class before the call, or, if
+  ///   the object was lazy, after its initialization.
+  static unsigned beginBuiltinConstruction(
+      Handle<JSObject> selfHandle,
+      Runtime &runtime,
+      unsigned count);
+
+  /// End what beginBuiltinConstruction started: publish the class of
+  /// \p selfHandle as a single-owner class, or, if it has more than
+  /// HiddenClass::kDictionaryThreshold properties, make it a cacheable
+  /// dictionary. Does not allocate.
+  static void endBuiltinConstruction(
+      Handle<JSObject> selfHandle,
+      Runtime &runtime);
 
   /// Allocate storage for a new slot after the slot index itself has been
   /// allocated by the hidden class.
@@ -1571,7 +1778,8 @@ class JSObject : public GCCell {
   ///   AddPropertyCacheEntry.
   /// \param unit the SHUnit in which to allocate AddPropertyCacheEntry.
   /// \param writeCacheEntry the existing cache entry (non-null)
-  /// \param startClazz the HiddenClass prior to adding the property
+  /// \param startClazz the HiddenClass prior to adding the property (must not
+  ///   be single-owner: the add leaves no object with it)
   /// \param slot the slot index at which the property will be added
   /// \param resultClazz the HiddenClass after adding the property (must not be
   ///   in dictionary mode)
@@ -1607,7 +1815,8 @@ class JSObject : public GCCell {
   /// \pre called only from addOwnPropertyImpl, for an add that
   ///   putComputedWithReceiver_RJS reached with a uniqued string key whose
   ///   SymbolID is \p name and with \p self as the receiver.
-  /// \pre \p resultClazz is not a dictionary.
+  /// \pre \p resultClazz is not a dictionary and \p startClazz is not
+  ///   single-owner.
   static void tryCacheComputedAdd(
       Handle<JSObject> self,
       Runtime &runtime,
@@ -1689,12 +1898,56 @@ class JSObject : public GCCell {
       Handle<> valueOrAccessor,
       PropOpFlags opFlags);
 
+  /// The part of \c putComputedWithReceiver_RJS after its fast paths: search
+  /// the prototype chain, and call the setter that it finds, or assign to the
+  /// property of the receiver or add it.
+  /// \param absentIndex a constant None, or \p nameValHandle as an array index,
+  ///   if \p selfHandle is the receiver and is known not to have the element.
+  ///   The search then starts with its prototype.
+  static CallResult<bool> putComputedFromChain_RJS(
+      Handle<JSObject> selfHandle,
+      Runtime &runtime,
+      Handle<> nameValHandle,
+      Handle<> valueHandle,
+      Handle<> receiver,
+      PropOpFlags opFlags,
+      OptValue<uint32_t> absentIndex);
+
+  /// Assign \p value to the element \p arrayIndex, which \p selfHandle does not
+  /// have. It has indexed storage, is extensible and is not a typed array.
+  static CallResult<bool> putNewElement(
+      Handle<JSObject> selfHandle,
+      Runtime &runtime,
+      uint32_t arrayIndex,
+      Handle<> value,
+      PropOpFlags opFlags);
+
   /// Calls ObjectVTable::haveOwnIndexed.
   static bool haveOwnIndexed(JSObject *self, Runtime &runtime, uint32_t index);
 
   /// Calls ObjectVTable::getOwnIndexedPropertyFlags.
   static OptValue<PropertyFlags>
   getOwnIndexedPropertyFlags(JSObject *self, Runtime &runtime, uint32_t index);
+
+  /// The part of \c getOwnPropertyKeys for the elements of an array in sparse
+  /// mode. Write their indices, in ascending order, to the elements of \p keys
+  /// from 0 on. The `length` of \p keys is not updated.
+  /// \param includeNonEnumerable whether to include the elements that are not
+  ///   enumerable.
+  /// \return the number of indices.
+  LLVM_ATTRIBUTE_NOINLINE static CallResult<uint32_t> appendSparseArrayIndices(
+      Handle<JSObject> selfHandle,
+      Runtime &runtime,
+      bool includeNonEnumerable,
+      Handle<JSArray> keys);
+
+  /// The part of \c forEachOwnPropertyWhile for the elements of an array in
+  /// sparse mode. \p indexedCB must not add or delete elements.
+  template <typename IndexedCB>
+  LLVM_ATTRIBUTE_NOINLINE static bool forEachSparseElementWhile(
+      Handle<JSObject> selfHandle,
+      Runtime &runtime,
+      const IndexedCB &indexedCB);
 
   /// A handler called when a data descriptor has the \c internalSetter flag
   /// set. It is invoked instead of updating the actual property value. The
@@ -1824,6 +2077,18 @@ CallResult<PseudoHandle<ArrayStorageSmall>> getForInPropertyNames(
     uint32_t &beginIndex,
     uint32_t &endIndex);
 
+/// \pre \p self is an ArrayImpl in sparse mode.
+/// \return the indices of its elements, in ascending order. If
+///   \p onlyEnumerable, those of the enumerable elements.
+std::vector<uint32_t>
+sparseArrayIndices(JSObject *self, PointerBase &base, bool onlyEnumerable);
+
+/// \pre \p self is an ArrayImpl in sparse mode whose element \p index is an
+///   accessor.
+/// \return the \c PropertyAccessor of the element, which must not reach JS.
+HermesValue
+getOwnIndexedAccessor(JSObject *self, Runtime &runtime, uint32_t index);
+
 /// Helper functions for initialising any kind of JSObject. Ensures direct
 /// property slots are initialized. Should be used in a placement new expression
 /// or with GC::makeA, whose result is passed through one of the init* methods:
@@ -1861,21 +2126,65 @@ HermesValue initToHermesValue(Runtime &runtime, JSObjectType *obj) {
 //===----------------------------------------------------------------------===//
 // Object inline methods.
 
+inline PropertyFlags JSObject::newPropertyFlags(DefinePropertyFlags dpFlags) {
+  // JSObject::addOwnProperty has a copy of this conversion. Keep the two the
+  // same.
+  PropertyFlags flags{};
+
+  // Accessors don't set writeable.
+  if (dpFlags.isAccessor()) {
+    dpFlags.setWritable = 0;
+    flags.accessor = 1;
+  }
+
+  // Override the default flags if specified.
+  if (dpFlags.setEnumerable)
+    flags.enumerable = dpFlags.enumerable;
+  if (dpFlags.setWritable)
+    flags.writable = dpFlags.writable;
+  if (dpFlags.setConfigurable)
+    flags.configurable = dpFlags.configurable;
+  flags.internalSetter = dpFlags.enableInternalSetter;
+
+  return flags;
+}
+
+template <typename IndexedCB>
+bool JSObject::forEachSparseElementWhile(
+    Handle<JSObject> selfHandle,
+    Runtime &runtime,
+    const IndexedCB &indexedCB) {
+  for (const uint32_t i : sparseArrayIndices(*selfHandle, runtime, false)) {
+    auto optPF = getOwnIndexedPropertyFlags(*selfHandle, runtime, i);
+    assert(optPF && "the element must exist");
+    ComputedPropertyDescriptor desc{*optPF, i};
+    desc.flags.indexed = true;
+    if (!indexedCB(runtime, i, desc))
+      return false;
+  }
+  return true;
+}
+
 template <typename IndexedCB, typename NamedCB>
 bool JSObject::forEachOwnPropertyWhile(
     Handle<JSObject> selfHandle,
     Runtime &runtime,
     const IndexedCB &indexedCB,
     const NamedCB &namedCB) {
-  auto range = getOwnIndexedRange(*selfHandle, runtime);
-  for (auto i = range.first; i != range.second; ++i) {
-    auto optPF = getOwnIndexedPropertyFlags(*selfHandle, runtime, i);
-    if (!optPF)
-      continue;
-    ComputedPropertyDescriptor desc{*optPF, i};
-    desc.flags.indexed = true;
-    if (!indexedCB(runtime, i, desc))
+  if (LLVM_UNLIKELY(selfHandle->getClass(runtime)->isSparseIndexed())) {
+    if (!forEachSparseElementWhile(selfHandle, runtime, indexedCB))
       return false;
+  } else {
+    auto range = getOwnIndexedRange(*selfHandle, runtime);
+    for (auto i = range.first; i != range.second; ++i) {
+      auto optPF = getOwnIndexedPropertyFlags(*selfHandle, runtime, i);
+      if (!optPF)
+        continue;
+      ComputedPropertyDescriptor desc{*optPF, i};
+      desc.flags.indexed = true;
+      if (!indexedCB(runtime, i, desc))
+        return false;
+    }
   }
 
   struct : public Locals {
@@ -2120,6 +2429,10 @@ inline CallResult<PseudoHandle<>> JSObject::getComputedSlotValue(
     assert(
         self->getClass(runtime)->hasIndexedStorage() &&
         "indexed flag set but no indexed storage");
+    if (LLVM_UNLIKELY(desc.flags.accessor)) {
+      return createPseudoHandle(
+          getOwnIndexedAccessor(self.get(), runtime, desc.slot));
+    }
     return createPseudoHandle(
         getOwnIndexed(std::move(self), runtime, desc.slot));
   }
@@ -2150,6 +2463,8 @@ inline HermesValue JSObject::getComputedSlotValueUnsafe(
     assert(
         self->getClass(runtime)->hasIndexedStorage() &&
         "indexed flag set but no indexed storage");
+    if (LLVM_UNLIKELY(desc.flags.accessor))
+      return getOwnIndexedAccessor(self.get(), runtime, desc.slot);
     return getOwnIndexed(std::move(self), runtime, desc.slot);
   }
   // Call is valid because this function cannot be called with a Proxy.
@@ -2376,6 +2691,14 @@ inline bool JSObject::shouldCacheForIn(Runtime &runtime) const {
 template <typename IndexType>
 inline OptValue<HermesValue>
 tryFastGetComputedMayAlloc(Runtime &runtime, JSObject *obj, IndexType index);
+
+/// The part of tryFastGetComputedMayAlloc() for an object that is not an
+/// ArrayImpl, for a caller that has tested that.
+template <typename IndexType>
+inline OptValue<HermesValue> tryFastGetComputedNotArrayMayAlloc(
+    Runtime &runtime,
+    JSObject *obj,
+    IndexType index);
 
 /// Attempt to get the value of an indexed property from an object cheaply,
 /// if the object is a JSArray, typed array, or a JSObject with indexed storage.

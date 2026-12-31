@@ -644,6 +644,27 @@ class JSLexer {
   /// Should be called in the middle of parsing a template literal.
   const Token *rescanRBraceInTemplateLiteral();
 
+  /// Scan the current token again as part of an expression. Call it if the
+  /// token follows a type, and was therefore scanned with GrammarContext::Type,
+  /// where for example `??` is two tokens.
+  /// \param grammarContext AllowDiv if the expression before the type can go
+  ///   on, or AllowRegExp if a new one starts.
+  const Token *rescanTokenAfterType(
+      GrammarContext grammarContext = GrammarContext::AllowDiv);
+
+  /// Replace the current token `<<` with its first character. This can be
+  /// undone with a SavePoint.
+  void splitLessLess() {
+    assert(token_.getKind() == TokenKind::lessless && "the token must be '<<'");
+    curCharPtr_ = token_.getStartLoc().getPointer() + 1;
+    token_.setPunctuator(TokenKind::less);
+    token_.setEnd(curCharPtr_);
+    if (LLVM_UNLIKELY(storeTokens_)) {
+      tokenStorage_.pop_back();
+      storeCurrentToken();
+    }
+  }
+
   /// Skip over any whitespace and return the kind of the next token.
   /// Does not report any error messages during lookahead.
   /// For example, this is used to determine whether we're in the
@@ -750,12 +771,12 @@ class JSLexer {
   }
 
   /// Store state of the lexer and allow rescanning from that point.
-  /// Can only save state when the current token is a punctuator,
-  /// TokenKind::identifier, TokenKind::rw_extends, or TokenKind::rw_case.
+  /// Can only save state when the current token is a punctuator, an identifier
+  /// or a reserved word.
   class SavePoint {
     JSLexer *const lexer_;
 
-    /// Saved token kind (punctuator, identifier, rw_extends, or rw_case).
+    /// Saved token kind (punctuator, identifier, or reserved word).
     TokenKind kind_;
 
     /// Saved identifier, nullptr if kind_ != identifier.
@@ -797,8 +818,8 @@ class JSLexer {
           tokenStorageSize_(lexer_->getStoredTokens().size()) {
       assert(
           (isPunctuatorDbg(kind_) || kind_ == TokenKind::identifier ||
-           kind_ == TokenKind::rw_extends || kind_ == TokenKind::rw_case) &&
-          "SavePoint can only be used for punctuators, identifier, `extends`, or `case`");
+           lexer_->getCurToken()->isResWord()) &&
+          "SavePoint can only be used for punctuators and names");
     }
 
     /// Restore the state of the lexer to the originally saved state.
@@ -806,7 +827,8 @@ class JSLexer {
       if (kind_ == TokenKind::identifier) {
         lexer_->unsafeSetIdentifier(ident_, loc_, range_);
       } else if (
-          kind_ == TokenKind::rw_extends || kind_ == TokenKind::rw_case) {
+          kind_ > TokenKind::_first_resword &&
+          kind_ < TokenKind::_last_resword) {
         lexer_->unsafeSetReservedWord(kind_, loc_, range_);
       } else {
         lexer_->unsafeSetPunctuator(kind_, loc_, range_);
@@ -828,6 +850,10 @@ class JSLexer {
             lexer_->tokenStorage_.begin() + tokenStorageSize_,
             lexer_->tokenStorage_.end());
       }
+      // splitLessLess() can have changed the current token.
+      if (LLVM_UNLIKELY(lexer_->getStoreTokens()) &&
+          !lexer_->tokenStorage_.empty())
+        lexer_->tokenStorage_.back() = StoredToken(kind_, range_);
     }
   };
 

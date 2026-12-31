@@ -32,6 +32,8 @@ namespace flow {
   _HERMES_SEMA_FLOW_DEFKIND(Generic)              \
   _HERMES_SEMA_FLOW_DEFKIND(InferencePlaceholder) \
   _HERMES_SEMA_FLOW_DEFKIND(Number)               \
+  _HERMES_SEMA_FLOW_DEFKIND(Int32)                \
+  _HERMES_SEMA_FLOW_DEFKIND(UInt32)               \
   _HERMES_SEMA_FLOW_DEFKIND(Symbol)               \
   _HERMES_SEMA_FLOW_DEFKIND(BigInt)               \
   _HERMES_SEMA_FLOW_DEFKIND(Any)                  \
@@ -102,6 +104,17 @@ static_assert(
 /// \return \p kind widened to the primary kind it represents, if it is a
 /// literal kind. Otherwise \p kind unchanged.
 TypeKind widenLiteralKind(TypeKind kind);
+
+/// \return whether \p kind is an integer type, `i32` or `u32`. These are
+/// subtypes of `number`.
+inline bool isIntegerKind(TypeKind kind) {
+  return kind == TypeKind::Int32 || kind == TypeKind::UInt32;
+}
+
+/// \return whether \p value is an integer in the range of the integer type
+/// \p kind. -0 is one: it is converted to 0.
+/// \pre isIntegerKind(kind).
+bool integerKindContains(TypeKind kind, double value);
 
 /// The backing storage for Types.
 /// Indicates the TypeKind and can be compared for equality, etc.
@@ -286,6 +299,10 @@ using CPtrType = SingleType<TypeKind::CPtr, PrimaryType>;
 /// Must not escape the FlowChecker, and will be replaced by a concrete type.
 using GenericType = SingleType<TypeKind::Generic, PrimaryType>;
 using NumberType = SingleType<TypeKind::Number, PrimaryType>;
+/// The type `i32`: a number that is an integer in [-2^31, 2^31 - 1].
+using Int32Type = SingleType<TypeKind::Int32, PrimaryType>;
+/// The type `u32`: a number that is an integer in [0, 2^32 - 1].
+using UInt32Type = SingleType<TypeKind::UInt32, PrimaryType>;
 using SymbolType = SingleType<TypeKind::Symbol, PrimaryType>;
 using BigIntType = SingleType<TypeKind::BigInt, PrimaryType>;
 
@@ -415,20 +432,30 @@ class UnionType : public SingleType<TypeKind::Union, TypeInfo> {
   /// This function only works when every element of \p types has itself already
   /// been correctly resolved, with nested unions collapsed and no duplicates.
   /// \param booleanType the boolean singleton, which replaces `true | false`.
+  /// \param numberType the number singleton, which replaces an integer type
+  ///   and another number type, see sortAndUniqueNonLoopingTypes().
   static void canonicalizeTypes(
       llvh::ArrayRef<Type *> types,
       llvh::SmallVectorImpl<Type *> &nonLoopingTypes,
       llvh::SmallVectorImpl<Type *> &loopingTypes,
-      Type *booleanType);
+      Type *booleanType,
+      Type *numberType);
 
   /// Unique types and sort them according to \c TypeInfo::compare. Also
   /// remove the literal types absorbed by another arm: a literal is absorbed
   /// by its base type (`string | "abc"` is `string`), by `any` and by
-  /// `mixed`. `true | false` is replaced with \p booleanType.
+  /// `mixed`, and a number literal also by an integer type that contains it
+  /// (`i32 | 5` is `i32`). `true | false` is replaced with \p booleanType.
+  ///
+  /// An integer type is never next to another number type: its raw form does
+  /// not tell which of the two a value is. So if there is `number`, or both
+  /// integer types, or an integer type and a number literal that it does not
+  /// contain, all of these are replaced with \p numberType.
   /// \param types the types that are known to be non-recursive.
   static void sortAndUniqueNonLoopingTypes(
       llvh::SmallVectorImpl<Type *> &types,
-      Type *booleanType);
+      Type *booleanType,
+      Type *numberType);
 
   /// Remove all the duplicates in the list of looping \p types.
   /// Runs in quadratic time on the length of the types because they can't be
@@ -507,8 +534,9 @@ class StringLiteralType : public TypeInfo {
 };
 
 /// The type of a single numeric literal, e.g. the type 1. Carries the literal
-/// value. A NumberLiteralType flows into Number, and into another
-/// NumberLiteralType only when the value is identical.
+/// value. A NumberLiteralType flows into Number, into another
+/// NumberLiteralType only when the value is identical, and with a checked cast
+/// into an integer type that contains the value.
 class NumberLiteralType : public TypeInfo {
   /// The literal value.
   double value_;
@@ -528,6 +556,19 @@ class NumberLiteralType : public TypeInfo {
     return t->getKind() == TypeKind::NumberLiteral;
   }
 };
+
+/// \return whether \p type is a number literal or a union of number literals,
+///   like the type of `c ? 1 : 0`, and \p pred is true for each value.
+template <typename Pred>
+bool isNumberLiteralWhere(Type *type, Pred pred) {
+  auto isLiteralWhere = [&pred](Type *t) {
+    auto *literal = llvh::dyn_cast<NumberLiteralType>(t->info);
+    return literal && pred(literal->getValue());
+  };
+  if (auto *unionType = llvh::dyn_cast<UnionType>(type->info))
+    return llvh::all_of(unionType->getTypes(), isLiteralWhere);
+  return isLiteralWhere(type);
+}
 
 /// The type of a single boolean literal, i.e. the type true or the type false.
 /// Carries the literal value. A BooleanLiteralType flows into Boolean, and into
@@ -1218,67 +1259,6 @@ class ClassConstructorType : public TypeWithId {
   }
 };
 
-/// Discriminator for the receiver of a builtin method (TypedLib functions
-/// declared with a "builtin" directive). populateBuiltinMethods registers
-/// methods whose 'this' is annotated T[], string or number under Array, String
-/// or Number. Only String and Number receivers are looked up when member
-/// accesses are checked (visitMemberString, visitMemberNumber); a method
-/// registered under Array is never found.
-enum class BuiltinReceiverKind : uint8_t { Array, String, Number };
-
-/// Key for looking up builtin methods.
-///
-/// Methods with "builtin" directive are stored here, so they can be looked up
-/// when typechecking builtin method calls.
-struct BuiltinMethodKey {
-  /// The kind of the receiver ('this' parameter) of the builtin method.
-  /// Note that we don't store a real Type here because it's easier to match
-  /// against builtin types with just the receiver kind, and we're only using
-  /// this key to lookup a small number of registered "builtin" methods.
-  BuiltinReceiverKind receiverKind;
-  /// The method name.
-  UniqueString *name;
-  /// Whether this is a static method (vs prototype/instance method).
-  bool isStatic;
-
-  /// \return a hash value for the key.
-  unsigned getHashValue() const {
-    return llvh::hash_combine(
-        (uint8_t)receiverKind,
-        llvh::hash_value(name),
-        llvh::hash_value(isStatic));
-  }
-
-  bool operator==(const BuiltinMethodKey &other) const {
-    return receiverKind == other.receiverKind && name == other.name &&
-        isStatic == other.isStatic;
-  }
-};
-
-/// DenseMapInfo specialization for BuiltinMethodKey.
-struct BuiltinMethodKeyInfo {
-  static inline BuiltinMethodKey getEmptyKey() {
-    return {
-        BuiltinReceiverKind::Array,
-        llvh::DenseMapInfo<UniqueString *>::getEmptyKey(),
-        false};
-  }
-  static inline BuiltinMethodKey getTombstoneKey() {
-    return {
-        BuiltinReceiverKind::Array,
-        llvh::DenseMapInfo<UniqueString *>::getTombstoneKey(),
-        false};
-  }
-  static unsigned getHashValue(const BuiltinMethodKey &key) {
-    return key.getHashValue();
-  }
-  static bool isEqual(
-      const BuiltinMethodKey &lhs,
-      const BuiltinMethodKey &rhs) {
-    return lhs == rhs;
-  }
-};
-
 class FlowContext {
   friend class FlowTypesDumper;
 
@@ -1437,20 +1417,6 @@ class FlowContext {
     return &allocTypes_.emplace_back(type, node);
   }
 
-  /// Register a builtin method in the table.
-  void registerBuiltinMethod(
-      const BuiltinMethodKey &key,
-      ESTree::FunctionDeclarationNode *funcDecl) {
-    builtinMethods_[key] = funcDecl;
-  }
-
-  /// Look up a builtin method. Returns nullptr if not found.
-  ESTree::FunctionDeclarationNode *findBuiltinMethod(
-      const BuiltinMethodKey &key) const {
-    auto it = builtinMethods_.find(key);
-    return it != builtinMethods_.end() ? it->second : nullptr;
-  }
-
   /// Register a builtin call target for IRGen.
   void setBuiltinCallTarget(
       ESTree::CallExpressionNode *call,
@@ -1463,6 +1429,18 @@ class FlowContext {
       ESTree::CallExpressionNode *call) const {
     auto it = builtinCallTargets_.find(call);
     return it != builtinCallTargets_.end() ? it->second : nullptr;
+  }
+
+  /// Record that a type annotation names i32 or u32.
+  void setHasIntegerTypes() {
+    hasIntegerTypes_ = true;
+  }
+
+  /// \return whether a type annotation names i32 or u32. If not, no type has
+  ///   them, because an expression only gets one of them from an operand or
+  ///   from the type that its place expects.
+  bool hasIntegerTypes() const {
+    return hasIntegerTypes_;
   }
 
   /// Record the generic Decl of the builtin Array<T> class (@Hermes.array).
@@ -1489,13 +1467,19 @@ class FlowContext {
     return t && isArrayClassType(t->info);
   }
 
+  /// \return the element type if \p classType is a specialization of the
+  /// builtin Array<T> class or derives from one, or nullptr otherwise.
+  Type *findArrayElementType(const ClassType *classType) const {
+    for (const ClassType *cur = classType; cur; cur = cur->getSuperClassInfo())
+      if (isArrayClassType(cur))
+        return getArrayElementType(cur);
+    return nullptr;
+  }
+
   /// \return true if \p classType is a specialization of the builtin Array<T>
   /// class or derives from one. Instances of such classes are fast arrays.
   bool derivesFromArrayClass(const ClassType *classType) const {
-    for (const ClassType *cur = classType; cur; cur = cur->getSuperClassInfo())
-      if (isArrayClassType(cur))
-        return true;
-    return false;
+    return findArrayElementType(classType) != nullptr;
   }
 
   /// \return the element type of an Array<T> specialization.
@@ -1532,14 +1516,6 @@ class FlowContext {
   /// This allows IRGen to look up the specialized function for a call.
   llvh::DenseMap<const ESTree::Node *, sema::Decl *> specializedMethodCalls_{};
 
-  /// Table mapping builtin method keys to their function declarations.
-  /// Populated by FlowChecker for functions with "builtin" directive.
-  llvh::DenseMap<
-      BuiltinMethodKey,
-      ESTree::FunctionDeclarationNode *,
-      BuiltinMethodKeyInfo>
-      builtinMethods_{};
-
   /// Maps CallExpressionNode to the builtin FunctionDeclarationNode.
   /// Needed for IRGen to generate direct calls to the builtins.
   llvh::
@@ -1549,6 +1525,9 @@ class FlowContext {
   /// The generic Decl of the builtin Array<T> class (@Hermes.array), or nullptr
   /// before it is discovered. Used to identify Array specializations.
   sema::Decl *arrayGenericClassDecl_ = nullptr;
+
+  /// Whether a type annotation names i32 or u32.
+  bool hasIntegerTypes_ = false;
 
   std::deque<Type> allocTypes_{};
 

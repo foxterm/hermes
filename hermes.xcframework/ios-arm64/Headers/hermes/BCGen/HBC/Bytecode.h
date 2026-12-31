@@ -169,13 +169,6 @@ class BytecodeFunction {
     return functionIR_;
   }
 #ifdef HERMES_ENABLE_DIRECT_BCGEN
-  /// Detach and return the owned IR Function* without destroying it.
-  Function *releaseFunctionIR() {
-    Function *ir = functionIR_;
-    functionIR_ = nullptr;
-    return ir;
-  }
-
   /// \return the DirectFunctionMeta attached to this function, or nullptr.
   DirectFunctionMeta *getDirectMeta() {
     return directMeta_.get();
@@ -270,8 +263,11 @@ struct DirectLiteralElem {
 #endif
 
 /// This class represents the in-memory representation of the bytecode module.
-/// It contains pointers into Context, so it must not outlive the associated
-/// Context.
+/// It contains pointers into Context (the CompiledRegExps in regExpTable_
+/// and, with DirectBCGen, the source locations in directTemplateSiteIDs_),
+/// which are used only while generating bytecode. It may outlive the Context
+/// only if no more functions will be generated into it and no
+/// BytecodeFunction holds IR or DirectFunctionMeta.
 class BytecodeModule {
   using FunctionList = std::vector<std::unique_ptr<BytecodeFunction>>;
   using SerializableBufferTy = std::vector<unsigned char>;
@@ -348,8 +344,7 @@ class BytecodeModule {
   BytecodeOptions options_{};
 
 #ifdef HERMES_ENABLE_DIRECT_BCGEN
-  /// Whether this BytecodeModule was compiled in DirectBCGen mode (possibly
-  /// with mixed per-function IR fallback).
+  /// Whether this BytecodeModule was compiled natively in DirectBCGen mode.
   bool isDirectMode_{false};
 
   /// Per-call-site template object IDs allocated by DirectBCGen, keyed by the
@@ -358,8 +353,8 @@ class BytecodeModule {
   llvh::DenseMap<const char *, uint32_t> directTemplateSiteIDs_{};
 #endif
 
-  /// Monotonic template object ID counter shared between DirectBCGen and IR
-  /// compilation (eager, lazy, and fallback) targeting this BytecodeModule.
+  /// Monotonic template object ID counter for this BytecodeModule (used across
+  /// eager and lazy compilations).
   uint32_t nextTemplateObjectID_{0};
 
 #ifdef HERMES_ENABLE_DIRECT_BCGEN
@@ -554,8 +549,8 @@ class BytecodeModule {
 
   void addCJSModuleStatic(uint32_t moduleID, uint32_t functionID) {
     assert(
-        cjsModuleTableStatic_.empty() &&
-        "Statically resolved modules must be in cjsModulesStatic_");
+        cjsModuleTable_.empty() &&
+        "Unresolved modules must be in cjsModuleTable_");
     cjsModuleTableStatic_.push_back({moduleID, functionID});
   }
 
@@ -658,6 +653,15 @@ class BytecodeModule {
 
   /// Truncate literal buffers and shape table back to a prior snapshot.
   void restoreLiteralBuffers(LiteralBufferSnapshot snap);
+
+  /// Restore the allocated StringSwitchImm count back to a prior snapshot on
+  /// batch rollback so discarded switches never grow the runtime switch cache.
+  void truncateStringSwitchImm(uint32_t count) {
+    assert(
+        count <= numStringSwitchImm_ &&
+        "Cannot grow numStringSwitchImm_ via truncateStringSwitchImm");
+    numStringSwitchImm_ = count;
+  }
 #endif
 
   /// Returns the amount of bytes in the object key buffer

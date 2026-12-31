@@ -55,6 +55,14 @@ class JSTypedArrayBase : public JSObject {
       Runtime &runtime,
       Handle<> thisArg,
       bool checkAttached = true);
+
+  /// TypedArraySetElement (ES2026 10.4.5) for a numeric index that is not
+  /// valid: convert \p value, which can run JS, and store nothing.
+  static ExecutionStatus putInvalidIndex_RJS(
+      Runtime &runtime,
+      Handle<JSTypedArrayBase> self,
+      Handle<> value);
+
   static bool classof(const GCCell *cell) {
     return kindInRange(
         cell->getKind(),
@@ -478,6 +486,24 @@ class JSTypedArray final : public JSTypedArrayBase {
       PseudoHandle<JSObject> self,
       Runtime &runtime,
       uint32_t index);
+
+  /// Assign to an element if it exists, see
+  /// ObjectVTable::setExistingOwnIndexed.
+  static CallResult<SetExistingResult> _setExistingOwnIndexedImpl(
+      Handle<JSObject> selfHandle,
+      Runtime &runtime,
+      uint32_t index,
+      Handle<> value);
+
+  /// The part of \c _setExistingOwnIndexedImpl for a value that has to be
+  /// converted, out of line to keep it out of the way of the others.
+  LLVM_ATTRIBUTE_NOINLINE static CallResult<SetExistingResult>
+  convertAndSetExisting(
+      Handle<JSObject> selfHandle,
+      Runtime &runtime,
+      uint32_t index,
+      Handle<> value);
+
   static CallResult<bool> _setOwnIndexedImpl(
       Handle<JSObject> selfHandle,
       Runtime &runtime,

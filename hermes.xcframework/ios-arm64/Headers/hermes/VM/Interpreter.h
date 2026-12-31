@@ -12,6 +12,14 @@
 #include "hermes/VM/ObjectAllocKind.h"
 #include "hermes/VM/Runtime.h"
 
+/// Alignment of the interpreter's function, see
+/// Interpreter::interpretFunction().
+#if defined(__GNUC__) || defined(__clang__)
+#define HERMES_INTERPRETER_ALIGNED __attribute__((aligned(64)))
+#else
+#define HERMES_INTERPRETER_ALIGNED
+#endif
+
 namespace hermes {
 namespace vm {
 
@@ -148,10 +156,16 @@ class Interpreter {
   /// Inlining this function is forbidden because it stores label values in a
   /// local static variable. Due to a bug in LLVM, it may sometimes be inlined
   /// anyway, so explicitly mark it as noinline.
+  /// With GCC and clang the function starts on a 64-byte boundary, so that
+  /// its handlers keep their position modulo 64 bytes when code placed
+  /// before it changes size; on x86-64 (Zen 4) a shift of 16 bytes changed
+  /// the speed of some benchmarks by up to 5%. The attribute is on this
+  /// declaration because the function is called before its definition, and
+  /// GCC and clang then ignore the attribute if it is only on the definition.
   template <bool SingleStep, bool EnableCrashTrace>
-  LLVM_ATTRIBUTE_NOINLINE static CallResult<HermesValue> interpretFunction(
-      Runtime &runtime,
-      InterpreterState &state);
+  HERMES_INTERPRETER_ALIGNED
+      LLVM_ATTRIBUTE_NOINLINE static CallResult<HermesValue>
+      interpretFunction(Runtime &runtime, InterpreterState &state);
 
   /// \return the HiddenClass for a new object created from the \p
   ///   shapeTableIndex.
@@ -208,14 +222,6 @@ class Interpreter {
       SymbolID flagsID,
       uint32_t regexpId);
 
-  /// Implements global variable declaration as per ES2023 16.1.7.10.a.i.
-  /// \return ExecutionStatus::EXCEPTION if the global object cannot be
-  /// expanded.
-  static ExecutionStatus declareGlobalVarImpl(
-      Runtime &runtime,
-      CodeBlock *curCodeBlock,
-      const Inst *ip);
-
 #ifdef HERMES_ENABLE_DEBUGGER
   /// Wrapper around runDebugger() that reapplies the interpreter state.
   /// Constructs an interpreter state from the given \p codeBlock and \p ip.
@@ -248,20 +254,16 @@ class Interpreter {
   //===========================================================================
   // Out-of-line implementations of entire instructions.
 
-  /// Partial implementation of ES6 18.2.1.1
-  /// `PerformEval(x, evalRealm, strictCaller=true, direct=true)`.
-  /// The difference is that we don't support actual lexical scope, of course.
-  static ExecutionStatus caseDirectEval(
+  /// Execute the instruction at \p ip, which is in the second level of opcodes.
+  /// The current IP in \p runtime must be \p ip.
+  /// \return the next instruction, or nullptr if an exception was thrown.
+  static const inst::Inst *executeExtInst(
       Runtime &runtime,
+      CodeBlock *curCodeBlock,
       PinnedHermesValue *frameRegs,
       const inst::Inst *ip);
 
   static ExecutionStatus caseDefineOwnByVal(
-      Runtime &runtime,
-      PinnedHermesValue *frameRegs,
-      const inst::Inst *ip);
-
-  static ExecutionStatus caseDefineOwnGetterSetterByVal(
       Runtime &runtime,
       PinnedHermesValue *frameRegs,
       const inst::Inst *ip);
@@ -289,29 +291,22 @@ class Interpreter {
       PinnedHermesValue *frameRegs,
       const Inst *ip);
 
-  static ExecutionStatus caseDelByVal(
+  /// The part of GetByVal for an element \p index of an array that is not in
+  /// its dense storage.
+  static ExecutionStatus caseGetByValNonDense(
       Runtime &runtime,
       PinnedHermesValue *frameRegs,
-      const inst::Inst *ip);
+      const inst::Inst *ip,
+      uint32_t index);
 
   static ExecutionStatus caseGetByVal(
       Runtime &runtime,
       PinnedHermesValue *frameRegs,
       const inst::Inst *ip);
-  static ExecutionStatus caseGetByValWithReceiver(
-      Runtime &runtime,
-      PinnedHermesValue *frameRegs,
-      const inst::Inst *ip);
-
   static ExecutionStatus casePutByVal(
       Runtime &runtime,
       PinnedHermesValue *frameRegs,
       const inst::Inst *ip);
-  static ExecutionStatus casePutByValWithReceiver(
-      Runtime &runtime,
-      PinnedHermesValue *frameRegs,
-      const inst::Inst *ip);
-
   static ExecutionStatus caseNewObjectWithBufferAndParent(
       Runtime &runtime,
       PinnedHermesValue *frameRegs,
@@ -351,12 +346,6 @@ class Interpreter {
       CodeBlock *curCodeBlock,
       PinnedHermesValue *frameRegs,
       const inst::Inst *ip);
-
-  /// Create a unique symbol value.
-  static ExecutionStatus caseCreatePrivateName(
-      Runtime &runtime,
-      PinnedHermesValue *frameRegs,
-      const Inst *ip);
 
   /// Create a unique symbol value.
   static ExecutionStatus casePrivateIsIn(

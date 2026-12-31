@@ -623,10 +623,11 @@ ESTREE_NODE_4_ARGS(
     NodePtr, source, true,
     NodeLabel, exportKind, false)
 
-ESTREE_NODE_2_ARGS(
+ESTREE_NODE_3_ARGS(
     ExportSpecifier, Base,
     NodePtr, exported, false,
-    NodePtr, local, false)
+    NodePtr, local, false,
+    NodeLabel, exportKind, false)
 ESTREE_NODE_1_ARGS(
     ExportNamespaceSpecifier, Base,
     NodePtr, exported, false)
@@ -1316,19 +1317,33 @@ ESTREE_NODE_3_ARGS(
     NodeList, params, false,
     NodePtr, returnType, false,
     NodePtr, typeParameters, true)
-ESTREE_NODE_3_ARGS(
+ESTREE_NODE_4_ARGS(
     TSConstructorType, TS,
     NodeList, params, false,
     NodePtr, returnType, false,
-    NodePtr, typeParameters, true)
-ESTREE_NODE_2_ARGS(
+    NodePtr, typeParameters, true,
+    NodeBoolean, abstract, false)
+// [asserts] parameterName [is typeAnnotation]
+ESTREE_NODE_3_ARGS(
     TSTypePredicate, TS,
     NodePtr, parameterName, false,
-    NodePtr, typeAnnotation, false)
+    NodePtr, typeAnnotation, true,
+    NodeBoolean, asserts, false)
 
 ESTREE_NODE_1_ARGS(
     TSTupleType, TS,
     NodeList, elementTypes, false)
+ESTREE_NODE_3_ARGS(
+    TSNamedTupleMember, TS,
+    NodePtr, label, false,
+    NodePtr, elementType, false,
+    NodeBoolean, optional, false)
+ESTREE_NODE_1_ARGS(
+    TSOptionalType, TS,
+    NodePtr, typeAnnotation, false)
+ESTREE_NODE_1_ARGS(
+    TSRestType, TS,
+    NodePtr, typeAnnotation, false)
 
 ESTREE_NODE_2_ARGS(
     TSTypeAssertion, TS,
@@ -1338,14 +1353,51 @@ ESTREE_NODE_2_ARGS(
     TSAsExpression, TS,
     NodePtr, expression, false,
     NodePtr, typeAnnotation, false)
+ESTREE_NODE_2_ARGS(
+    TSSatisfiesExpression, TS,
+    NodePtr, expression, false,
+    NodePtr, typeAnnotation, false)
+// expression!
+ESTREE_NODE_1_ARGS(
+    TSNonNullExpression, TS,
+    NodePtr, expression, false)
+// expression<typeParameters>, if it isn't the callee of a call or of `new`, or
+// the superclass of a class, without parentheses. It can be the tag of a
+// TaggedTemplateExpression.
+ESTREE_NODE_2_ARGS(
+    TSInstantiationExpression, TS,
+    NodePtr, expression, false,
+    NodePtr, typeParameters, false)
 
-ESTREE_NODE_5_ARGS(
+// A function declaration without a body, for example an overload.
+ESTREE_NODE_6_ARGS(
+    TSDeclareFunction, TS,
+    NodePtr, id, true,
+    NodeList, params, false,
+    NodePtr, typeParameters, true,
+    NodePtr, returnType, true,
+    NodeBoolean, generator, false,
+    NodeBoolean, async, false)
+// A method without a body: an overload or an abstract method.
+// `value` is a `TSDeclareFunction`.
+ESTREE_NODE_8_ARGS(
+    TSDeclareMethod, TS,
+    NodePtr, key, false,
+    NodePtr, value, false,
+    NodeLabel, kind, false,
+    NodeBoolean, computed, false,
+    NodeBoolean, static, false,
+    NodeBoolean, optional, false,
+    NodeList, decorators, false,
+    NodePtr, tsModifiers, false)
+ESTREE_NODE_6_ARGS(
     TSParameterProperty, TS,
     NodePtr, parameter, false,
     NodeLabel, accessibility, true,
     NodeBoolean, readonly, false,
     NodeBoolean, static, false,
-    NodeBoolean, export, false)
+    NodeBoolean, export, false,
+    NodeBoolean, override, false)
 
 ESTREE_NODE_3_ARGS(
     TSTypeAliasDeclaration, TS,
@@ -1363,39 +1415,71 @@ ESTREE_NODE_2_ARGS(
     TSInterfaceHeritage, TS,
     NodePtr, expression, false,
     NodePtr, typeParameters, true)
+ESTREE_NODE_2_ARGS(
+    TSClassImplements, TS,
+    NodePtr, expression, false,
+    NodePtr, typeParameters, true)
 ESTREE_NODE_1_ARGS(
     TSInterfaceBody, TS,
     NodeList, body, false)
 
-ESTREE_NODE_2_ARGS(
+ESTREE_NODE_3_ARGS(
     TSEnumDeclaration, TS,
     NodePtr, id, false,
-    NodeList, members, false)
-ESTREE_NODE_2_ARGS(
+    NodeList, members, false,
+    NodeBoolean, const, false)
+ESTREE_NODE_3_ARGS(
     TSEnumMember, TS,
     NodePtr, id, false,
-    NodePtr, initializer, true)
+    NodePtr, initializer, true,
+    NodeBoolean, computed, false)
 
-ESTREE_NODE_2_ARGS(
+// `kind` is "namespace", "module" or "global".
+// The body is null in `declare module "m";`.
+ESTREE_NODE_3_ARGS(
     TSModuleDeclaration, TS,
     NodePtr, id, false,
-    NodePtr, body, false)
+    NodePtr, body, true,
+    NodeLabel, kind, false)
 ESTREE_NODE_1_ARGS(
     TSModuleBlock, TS,
     NodeList, body, false)
-ESTREE_NODE_2_ARGS(
-    TSModuleMember, TS,
+
+// `declare` before any declaration.
+ESTREE_NODE_1_ARGS(
+    TSAmbientDeclaration, TS,
+    NodePtr, declaration, false)
+
+// `import x = require("m")` or `import x = a.b`
+ESTREE_NODE_3_ARGS(
+    TSImportEqualsDeclaration, TS,
     NodePtr, id, false,
-    NodePtr, initializer, true)
+    NodePtr, moduleReference, false,
+    NodeLabel, importKind, false)
+// `require("m")`
+ESTREE_NODE_1_ARGS(
+    TSExternalModuleReference, TS,
+    NodePtr, expression, false)
+// `export = x`
+ESTREE_NODE_1_ARGS(
+    TSExportAssignment, TS,
+    NodePtr, expression, false)
+// `export as namespace A`
+ESTREE_NODE_1_ARGS(
+    TSNamespaceExportDeclaration, TS,
+    NodePtr, id, false)
 
 ESTREE_NODE_1_ARGS(
     TSTypeParameterDeclaration, TS,
     NodeList, params, false)
-ESTREE_NODE_3_ARGS(
+ESTREE_NODE_6_ARGS(
     TSTypeParameter, TS,
     NodePtr, name, false,
     NodePtr, constraint, true,
-    NodePtr, default, true)
+    NodePtr, default, true,
+    NodeBoolean, const, false,
+    NodeBoolean, in, false,
+    NodeBoolean, out, false)
 
 ESTREE_NODE_1_ARGS(
     TSTypeParameterInstantiation, TS,
@@ -1407,9 +1491,28 @@ ESTREE_NODE_1_ARGS(
 ESTREE_NODE_1_ARGS(
     TSIntersectionType, TS,
     NodeList, types, false)
-ESTREE_NODE_1_ARGS(
+ESTREE_NODE_2_ARGS(
     TSTypeQuery, TS,
-    NodePtr, exprName, false)
+    NodePtr, exprName, false,
+    NodePtr, typeParameters, true)
+// import(source, options).qualifier<typeParameters>
+ESTREE_NODE_4_ARGS(
+    TSImportType, TS,
+    NodePtr, source, false,
+    NodePtr, options, true,
+    NodePtr, qualifier, true,
+    NodePtr, typeParameters, true)
+ESTREE_NODE_2_ARGS(
+    TSTemplateLiteralType, TS,
+    NodeList, quasis, false,
+    NodeList, types, false)
+ESTREE_NODE_1_ARGS(
+    TSInferType, TS,
+    NodePtr, typeParameter, false)
+ESTREE_NODE_2_ARGS(
+    TSTypeOperator, TS,
+    NodeLabel, operator, false,
+    NodePtr, typeAnnotation, false)
 ESTREE_NODE_4_ARGS(
     TSConditionalType, TS,
     NodePtr, checkType, false,
@@ -1420,6 +1523,17 @@ ESTREE_NODE_4_ARGS(
 ESTREE_NODE_1_ARGS(
     TSTypeLiteral, TS,
     NodeList, members, false)
+// {readonly [key in constraint as nameType]?: typeAnnotation}
+// optional and readonly are "+" or "-" (the sign), "true" (no sign), or null (no
+// modifier).
+ESTREE_NODE_6_ARGS(
+    TSMappedType, TS,
+    NodePtr, key, false,
+    NodePtr, constraint, false,
+    NodePtr, nameType, true,
+    NodeLabel, optional, true,
+    NodeLabel, readonly, true,
+    NodePtr, typeAnnotation, true)
 ESTREE_NODE_8_ARGS(
     TSPropertySignature, TS,
     NodePtr, key, false,
@@ -1430,25 +1544,40 @@ ESTREE_NODE_8_ARGS(
     NodeBoolean, readonly, false,
     NodeBoolean, static, false,
     NodeBoolean, export, false)
-ESTREE_NODE_4_ARGS(
+// kind is "method", "get" or "set".
+ESTREE_NODE_7_ARGS(
     TSMethodSignature, TS,
     NodePtr, key, false,
+    NodePtr, typeParameters, true,
     NodeList, params, false,
     NodePtr, returnType, true,
+    NodeLabel, kind, false,
+    NodeBoolean, optional, false,
     NodeBoolean, computed, false)
-ESTREE_NODE_2_ARGS(
+ESTREE_NODE_4_ARGS(
     TSIndexSignature, TS,
     NodeList, parameters, false,
-    NodePtr, typeAnnotation, true)
-ESTREE_NODE_2_ARGS(
+    NodePtr, typeAnnotation, true,
+    NodeBoolean, readonly, false,
+    NodeBoolean, static, false)
+ESTREE_NODE_3_ARGS(
     TSCallSignatureDeclaration, TS,
+    NodePtr, typeParameters, true,
+    NodeList, params, false,
+    NodePtr, returnType, true)
+ESTREE_NODE_3_ARGS(
+    TSConstructSignatureDeclaration, TS,
+    NodePtr, typeParameters, true,
     NodeList, params, false,
     NodePtr, returnType, true)
 
-ESTREE_NODE_2_ARGS(
+ESTREE_NODE_5_ARGS(
     TSModifiers, TS,
-    NodeLabel, accessibility, false,
-    NodeBoolean, readonly, false)
+    NodeLabel, accessibility, true,
+    NodeBoolean, readonly, false,
+    NodeBoolean, override, false,
+    NodeBoolean, abstract, false,
+    NodeBoolean, definite, false)
 
 ESTREE_LAST(TS)
 

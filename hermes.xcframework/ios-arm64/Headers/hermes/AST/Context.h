@@ -17,6 +17,7 @@
 #include "hermes/Support/StringTable.h"
 
 #include "llvh/ADT/StringRef.h"
+#include "llvh/Support/SaveAndRestore.h"
 
 namespace hermes {
 
@@ -34,6 +35,9 @@ struct CodeGenerationSettings {
   bool test262{false};
   /// Whether we should emit TDZ checks.
   bool enableTDZ{true};
+  /// Whether arithmetic on the types i32 and u32 throws a TypeError if the
+  /// result is not in the range of the type. Otherwise the result wraps.
+  bool checkIntegerOverflow{false};
   /// Whether we should emit fast (non-compliant) array destructuring.
   bool enableFastDestructure{false};
   /// Dump register liveness intervals.
@@ -54,6 +58,28 @@ struct CodeGenerationSettings {
   StringSetVector noDumpFunctions;
   // Time the optimizer by phases.
   bool timeCompiler{false};
+};
+
+/// What operations and conversions cost in a backend, for the pass that
+/// computes on raw integers instead of numbers (see ConvertToBits32.cpp).
+struct Bits32Costs {
+  /// An operation on numbers or raw integers.
+  unsigned operation{1};
+  /// A conversion between a raw integer and a number that is known to be such
+  /// an integer.
+  unsigned exactConversion{1};
+  /// A conversion of any other number to a raw integer.
+  unsigned checkedConversion{3};
+  /// A bit operation on numbers, without the conversions that it does inside.
+  /// It also has a slow path for operands that are no numbers.
+  unsigned numberBitwise{2};
+  /// The remainder of two numbers, if the divisor is a literal.
+  unsigned numberModulo{5};
+
+  /// Which connected groups of operations to convert.
+  enum class Webs : uint8_t { IfCheaper, All, None };
+  /// Anything but IfCheaper is for tests.
+  Webs webs{Webs::IfCheaper};
 };
 
 struct OptimizationSettings {
@@ -86,6 +112,10 @@ struct OptimizationSettings {
   /// (which will prevent unbounded code growth in "opt-to-fixed-point"
   /// compilations).
   bool limitRecursiveInlining{false};
+
+  /// If set, compute on raw integers instead of numbers where that is cheaper.
+  /// None for a backend that has no instructions for raw integers.
+  OptValue<Bits32Costs> bits32Costs{llvh::None};
 };
 
 enum class DebugInfoSetting {
@@ -305,7 +335,9 @@ class Context {
   /// The separate native context. It is automatically created on construction.
   std::unique_ptr<NativeContext> nativeContext_;
 
-  std::unique_ptr<irdumper::Namer> persistentIRNamer_;
+  /// Optional persistent namer for IR dumps. Uses shared_ptr so ~Context() and
+  /// clearPersistentIRNamer() do not require the complete irdumper::Namer type.
+  std::shared_ptr<irdumper::Namer> persistentIRNamer_;
 
  public:
   explicit Context(
@@ -477,6 +509,21 @@ class Context {
     return parseTS_;
   }
 
+  /// Parse embedded Flow sources such as TypedLib independently of the input
+  /// dialect. Restore both parser settings on scope exit.
+  class ScopedParseFlow {
+    ScopedParseFlow(const ScopedParseFlow &) = delete;
+    void operator=(const ScopedParseFlow &) = delete;
+
+    llvh::SaveAndRestore<ParseFlowSetting> parseFlow_;
+    llvh::SaveAndRestore<bool> parseTS_;
+
+   public:
+    explicit ScopedParseFlow(Context &context)
+        : parseFlow_(context.parseFlow_, ParseFlowSetting::ALL),
+          parseTS_(context.parseTS_, false) {}
+  };
+
   void setTransformTS(bool transformTS) {
     transformTS_ = transformTS;
   }
@@ -599,7 +646,9 @@ class Context {
   /// Create and install a new persistent namer for IR dumps.
   void createPersistentIRNamer();
   /// Clear and destroy the persistent namer for IR dumps.
-  void clearPersistentIRNamer();
+  void clearPersistentIRNamer() {
+    persistentIRNamer_.reset();
+  }
 
   /// Return the optional persistent namer used for IR dumps, or nullptr.
   irdumper::Namer *getPersistentIRNamer() {

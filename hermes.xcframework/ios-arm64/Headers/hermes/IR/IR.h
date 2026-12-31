@@ -82,7 +82,8 @@ class SideEffect {
   /// affect the state of the world or the result of the instruction. For
   /// example, two identical instructions that have \p Idempotent set may be
   /// merged if they are only separated by instructions that have no side
-  /// effects.
+  /// effects. If \c Throw is also set, whether the instruction throws depends
+  /// only on its operands.
   /// \c Unhoistable implies that an instruction must not be hoisted out of its
   /// basic block (e.g. by CodeMotion) because it relies on preconditions which
   /// aren't fully expressed only by its operands.
@@ -149,8 +150,14 @@ class SideEffect {
   /// AllocObject, CreateFunction) since they produce a different reference each
   /// time.
   bool isPure() const {
-    return !hasSideEffect() && !getReadStack() && !getReadHeap() &&
-        !getReadFrame() && getIdempotent();
+    return !getThrow() && isPureExceptThrow();
+  }
+
+  /// Determine if the instruction is pure, except that it may throw. Whether it
+  /// throws depends only on its operands.
+  bool isPureExceptThrow() const {
+    return !getWriteStack() && !getWriteHeap() && !getWriteFrame() &&
+        !getReadStack() && !getReadHeap() && !getReadFrame() && getIdempotent();
   }
 
   /// Helper functions to expose the SideEffectKind interface.
@@ -187,40 +194,62 @@ class SideEffect {
 #undef SIDE_EFFECT_FIELDS
 };
 
+/// The kind of each Value.
 enum class ValueKind : uint8_t {
-  First_ValueKind,
 #define DEF_VALUE(CLASS, PARENT) CLASS##Kind,
-#define BEGIN_VALUE(CLASS, PARENT) First_##CLASS##Kind,
 #define DEF_TAG(NAME, PARENT) NAME##Kind,
-#define END_VALUE(CLASS) Last_##CLASS##Kind,
 #define MARK_VALUE(CLASS) CLASS##Kind,
-#define MARK_FIRST(CLASS, PARENT) First_##CLASS##Kind,
-#define MARK_LAST(CLASS) Last_##CLASS##Kind,
+#include "hermes/IR/ValueKinds.def"
+};
+
+/// The range of kinds of each class, from First_CLASSKind up to, but not
+/// including, Last_CLASSKind. A marker has the value of the next kind, because
+/// the enumerator after it sets the counter back. The kinds themselves are only
+/// here to advance the counter. They are in an enum of their own, so that
+/// debuggers do not print markers in place of kinds.
+enum class ValueKindMarker : int {
+#define DEF_VALUE(CLASS, PARENT) CLASS##Kind,
+#define DEF_TAG(NAME, PARENT) NAME##Kind,
+#define MARK_VALUE(CLASS) CLASS##Kind,
+#define MARK_FIRST(CLASS, PARENT) \
+  First_##CLASS##Kind, Rewind_First_##CLASS##Kind = First_##CLASS##Kind - 1,
+#define MARK_LAST(CLASS) \
+  Last_##CLASS##Kind, Rewind_Last_##CLASS##Kind = Last_##CLASS##Kind - 1,
+#define BEGIN_VALUE(CLASS, PARENT) MARK_FIRST(CLASS, PARENT)
+#define END_VALUE(CLASS) MARK_LAST(CLASS)
+  First_ValueKind,
+  Rewind_First_ValueKind = First_ValueKind - 1,
 #include "hermes/IR/ValueKinds.def"
   Last_ValueKind,
 };
 
-static inline bool kindInRange(ValueKind kind, ValueKind from, ValueKind to) {
-  return kind > from && kind < to;
+/// \return whether \p kind is in the range from \p first up to, but not
+///   including, \p last.
+static constexpr bool
+kindInRange(ValueKind kind, ValueKindMarker first, ValueKindMarker last) {
+  return (int)kind >= (int)first && (int)kind < (int)last;
 }
 
 /// Return true if the specified kind falls in the range of the specified class.
 #define HERMES_IR_KIND_IN_CLASS(kind, CLASS) \
   kindInRange(                               \
-      kind, ValueKind::First_##CLASS##Kind, ValueKind::Last_##CLASS##Kind)
+      kind,                                  \
+      ValueKindMarker::First_##CLASS##Kind,  \
+      ValueKindMarker::Last_##CLASS##Kind)
 
 /// Return the numeric offset of the specified kind from the first kind in the
 /// class.
 #define HERMES_IR_KIND_TO_OFFSET(CLASS, kind) \
-  ((int)(kind) - (int)ValueKind::First_##CLASS##Kind - 1)
+  ((int)(kind) - (int)ValueKindMarker::First_##CLASS##Kind)
 
 /// Convert from an offset to a ValueKind inside a class.
 #define HERMES_IR_OFFSET_TO_KIND(CLASS, offset) \
-  ((ValueKind)((int)ValueKind::First_##CLASS##Kind + (offset) + 1))
+  ((ValueKind)((int)ValueKindMarker::First_##CLASS##Kind + (offset)))
 
 /// Return number of values in an IR class.
-#define HERMES_IR_CLASS_LENGTH(CLASS) \
-  ((int)ValueKind::Last_##CLASS##Kind - (int)ValueKind::First_##CLASS##Kind - 1)
+#define HERMES_IR_CLASS_LENGTH(CLASS)         \
+  ((int)ValueKindMarker::Last_##CLASS##Kind - \
+   (int)ValueKindMarker::First_##CLASS##Kind)
 
 /// A set of attributes to be associated with Values.
 union Attributes {
@@ -775,8 +804,12 @@ class LiteralNumber : public Literal, public llvh::FoldingSetNode {
 
   explicit LiteralNumber(double val)
       : Literal(ValueKind::LiteralNumberKind), value(val) {
+    // The smallest type that contains the value. An integer in [0, 2^31 - 1] is
+    // in both int32 and uint32, so its union with either of them is that type.
     if (isInt32Representible()) {
-      setType(Type::createInt32());
+      setType(value >= 0 ? Type::createUInt31() : Type::createInt32());
+    } else if (isUInt32Representible()) {
+      setType(Type::createUint32());
     } else {
       setType(Type::createNumber());
     }
@@ -927,6 +960,9 @@ using LiteralBuiltinIdx = LiteralWrapper<
     BuiltinMethod::Enum,
     ValueKind::LiteralBuiltinIdxKind,
     Type::createNumber>;
+/// A constant of type bits32.
+using LiteralBits32 =
+    LiteralWrapper<uint32_t, ValueKind::LiteralBits32Kind, Type::createBits32>;
 using LiteralIRType =
     LiteralWrapper<Type, ValueKind::LiteralIRTypeKind, Type::createNull>;
 using LiteralTypeOfIsTypes = LiteralWrapper<
@@ -1148,7 +1184,10 @@ class Instruction
   bool hasOutput() const;
 
   /// \return whether this instruction is a typed instruction and should not,
-  /// e.g. have its type inferred by TypeInference.
+  /// e.g. have its type inferred by TypeInference. An FModuloInst is not,
+  /// although all other FBinaryMathInsts are: its dividend can turn out to be
+  /// an integer long after the instruction was created, e.g. when it is
+  /// inlined.
   bool isTyped() const;
 
   /// Returns true if any of the operands can have an "empty" or "uninit" type.
@@ -1255,7 +1294,10 @@ class Instruction
   /// (The instruction cannot be a Phi, since that might have loops.)
   llvh::hash_code getSimpleHashCode() const;
 
-  /// Return true if \p RHS is equal to this instruction.
+  /// Return true if \p RHS is equal to this instruction. The types of the two
+  /// can still differ in the numbers they contain, e.g. number and uint31. Both
+  /// types are right for both instructions, so the one that is kept should get
+  /// the intersection (see replaceWithIdentical()).
   bool isIdenticalTo(const Instruction *RHS) const;
 };
 
@@ -1435,30 +1477,6 @@ class VariableScope
   /// Defaulted to UINT32_MAX to indicate that it hasn't been assigned yet.
   uint32_t numVisibleVariables_ = UINT32_MAX;
 
-#ifdef HERMES_ENABLE_DIRECT_BCGEN
-  /// If true, resetForMoreCompilation() skips reclaiming this scope even when
-  /// it has no IR users (used for Direct-to-IR bridged scopes).
-  bool pinned_{false};
-
-  /// If true, this scope was synthesized by the Direct-to-IR captured-scope
-  /// bridge to mirror a materialized Direct environment.
-  bool isBridgedFromDirect_{false};
-
-  /// Opaque pointer to the owning DirectScopeTable for a bridged scope.
-  const void *bridgeScopeTable_{nullptr};
-
-  /// DirectScopeID within bridgeScopeTable_ for a bridged scope.
-  uint32_t bridgeScopeID_{0};
-
-  /// Assign fixed slot indices [0..variables_.size()) directly without
-  /// reordering, asserting that [0..numVisible) are visible and
-  /// [numVisible..size) are hidden. Subsequent calls to
-  /// assignIndexToVariables() become no-ops. Private to Module so callers go
-  /// through Module::assignFixedSlotIndices(), preserving the
-  /// [assigned..., unassigned...] invariant on Module::variableScopes_.
-  void assignFixedSlotIndices(uint32_t numVisible);
-#endif
-
  public:
   VariableScope(VariableScope *parentScope);
 
@@ -1511,37 +1529,6 @@ class VariableScope
   /// allocated, so the layout of environments corresponding to this
   /// VariableScope must no longer change (no Variables added or removed).
   void assignIndexToVariables();
-
-#ifdef HERMES_ENABLE_DIRECT_BCGEN
-  /// Pin or unpin this scope against reclamation in
-  /// Module::resetForMoreCompilation().
-  void setPinned(bool pinned = true) {
-    pinned_ = pinned;
-  }
-  /// \return true if this scope is pinned against reclamation.
-  bool isPinned() const {
-    return pinned_;
-  }
-
-  /// Mark this scope as bridged from a Direct-compiled ancestor scope.
-  void setBridgedFromDirect(const void *scopeTable, uint32_t scopeID) {
-    isBridgedFromDirect_ = true;
-    bridgeScopeTable_ = scopeTable;
-    bridgeScopeID_ = scopeID;
-  }
-  /// \return true if this scope was bridged from DirectBCGen.
-  bool isBridgedFromDirect() const {
-    return isBridgedFromDirect_;
-  }
-  /// \return the opaque DirectScopeTable pointer for a bridged scope.
-  const void *getBridgeScopeTable() const {
-    return bridgeScopeTable_;
-  }
-  /// \return the DirectScopeID for a bridged scope.
-  uint32_t getBridgeScopeID() const {
-    return bridgeScopeID_;
-  }
-#endif
 
   ~VariableScope() {
     // Free all variables.
@@ -2231,56 +2218,6 @@ class OptimizationContext {
   std::shared_ptr<LowerBuiltinCallsContext> lowerBuiltinCallsContext = nullptr;
 };
 
-#ifdef HERMES_ENABLE_DIRECT_BCGEN
-/// Destination-module cache holding bridged VariableScopes, Variables, and
-/// GlobalObjectProperties synthesized from a Direct-compiled ancestor scope
-/// chain when a nested function falls back to IR.
-struct DirectBridgeCache {
-  /// Bridged IR Variables for a private method/accessor owned by a
-  /// Direct-compiled class scope.
-  /// Standalone PrivateMethod, PrivateGetter, and PrivateSetter store their
-  /// closure in `funcOrGetter`; PrivateGetterSetter populates both
-  /// `funcOrGetter` (getter) and `setter`.
-  struct BridgedPrivateEntry {
-    Variable *classBrand{nullptr};
-    Variable *funcOrGetter{nullptr};
-    Variable *setter{nullptr};
-  };
-
-  /// Map from (const DirectScopeTable *, DirectScopeID) to bridged
-  /// VariableScope*.
-  llvh::DenseMap<std::pair<const void *, uint32_t>, VariableScope *>
-      bridgeScopes{};
-  /// Per-bridged-VariableScope mapping from sema::Decl* to Variable*.
-  llvh::
-      DenseMap<VariableScope *, llvh::DenseMap<const sema::Decl *, Variable *>>
-          declMaps{};
-  /// Per-bridged-VariableScope set of sema::LexicalScope*s mapped to that
-  /// bridged VariableScope.
-  llvh::DenseMap<
-      VariableScope *,
-      llvh::SmallPtrSet<const sema::LexicalScope *, 4>>
-      scopeMaps{};
-  /// Per-bridged-VariableScope mapping from private method/accessor Decl* to
-  /// its bridged brand & closure Variables.
-  llvh::DenseMap<
-      VariableScope *,
-      llvh::DenseMap<const sema::Decl *, BridgedPrivateEntry>>
-      privateEntries{};
-  /// Declared global properties bridged into this Module without mutating
-  /// shared sema::Decl::customData.
-  llvh::DenseMap<const sema::Decl *, GlobalObjectProperty *> globalProps{};
-
-  /// Atomically erase all cache entries for bridged scope \p vs (keyed by
-  /// {\p scopeTable, \p scopeID}) from bridgeScopes, declMaps, scopeMaps, and
-  /// privateEntries.
-  void eraseBridgedScope(
-      const void *scopeTable,
-      uint32_t scopeID,
-      VariableScope *vs);
-};
-#endif
-
 class Module : public Value {
   Module(const Module &) = delete;
   void operator=(const Module &) = delete;
@@ -2368,6 +2305,7 @@ class Module : public Value {
   using ValueOFS = OwningFoldingSet<T, ValueCreator<T>, ValueDeleter>;
 
   ValueOFS<LiteralNumber> literalNumbers_{};
+  ValueOFS<LiteralBits32> literalBits32s_{};
   ValueOFS<LiteralBigInt> literalBigInts_{};
   ValueOFS<LiteralString> literalStrings_{};
   ValueOFS<LiteralPrivateName> literalPrivateNames_{};
@@ -2434,20 +2372,17 @@ class Module : public Value {
   uint32_t nextTemplateObjectID_{0};
 
   /// Optional external counter shared with a destination BytecodeModule so
-  /// DirectBCGen and IR (including lazy and fallback) allocate disjoint
-  /// per-site template object IDs.
+  /// lazy compilations allocate disjoint per-site template object IDs.
   uint32_t *externalTemplateIDCounter_{nullptr};
-
-#ifdef HERMES_ENABLE_DIRECT_BCGEN
-  /// Optional destination-owned cache for Direct-to-IR captured-scope bridging.
-  std::unique_ptr<DirectBridgeCache> directBridgeCache_{};
-#endif
 
   /// Set to true when lowerIR has been called on this Module.
   bool isLowered_{false};
 
   /// Set to true when generator functions have been lowered.
   bool areGeneratorsLowered_{false};
+
+  /// Set to true when the module can contain raw integers.
+  bool hasRawIntegers_{false};
 
   /// Extra data to be shared between optimization passes.
   OptimizationContext optContext_{};
@@ -2518,13 +2453,6 @@ class Module : public Value {
     return topLevelFunction_;
   }
 
-#ifdef HERMES_ENABLE_DIRECT_BCGEN
-  /// Lazily create and cache a persistent dummy top-level IR Function for
-  /// DirectBCGen per-function IR fallback and eval-root IR fallback. Owned for
-  /// the Module's lifetime (never enrolled in batchFallbackIRFuncs).
-  Function *getOrCreateDirectDummyTopLevel();
-#endif
-
   /// \return the list of variable scopes owned by this module.
   /// NOTE: DO NOT append or remove from the returned list.
   /// ONLY use addVariableScope and destroyVariableScope for that.
@@ -2547,51 +2475,6 @@ class Module : public Value {
   /// Remove and destroy a VariableScope owned by this Module.
   /// \pre \p variableScope has no users.
   void destroyVariableScope(VariableScope *varScope);
-
-#ifdef HERMES_ENABLE_DIRECT_BCGEN
-  /// Unpin \p vs; if it currently has no users, immediately unlink it from its
-  /// scope chain and destroy it, otherwise insert it into
-  /// maybeDeadVariableScopes_ for later reclamation.
-  void unpinAndDestroyScopeIfUnused(VariableScope *vs);
-
-  /// Clear uses of \p F, unlink it from whichever intrusive list (FunctionList
-  /// or compiledFunctions_) it resides in, and destroy it.
-  void eraseFunctionFromAnyList(Function *F);
-
-  /// \return this Module's DirectBridgeCache, creating it lazily if needed.
-  DirectBridgeCache &getOrCreateDirectBridgeCache() {
-    if (!directBridgeCache_) {
-      directBridgeCache_ = std::make_unique<DirectBridgeCache>();
-    }
-    return *directBridgeCache_;
-  }
-
-  /// \return this Module's DirectBridgeCache, or nullptr if none exists.
-  DirectBridgeCache *getDirectBridgeCache() {
-    return directBridgeCache_.get();
-  }
-  const DirectBridgeCache *getDirectBridgeCache() const {
-    return directBridgeCache_.get();
-  }
-
-  /// Look up a bridged IR Value (Variable* or GlobalObjectProperty*) for
-  /// \p decl by walking \p parentScope's ancestor chain against
-  /// directBridgeCache_, then checking bridged globalProps.
-  Value *lookupBridgedDecl(VariableScope *parentScope, const sema::Decl *decl)
-      const;
-
-  /// Look up the bridged VariableScope* for \p scope by walking
-  /// \p parentScope's ancestor chain against directBridgeCache_.
-  VariableScope *lookupBridgedScope(
-      VariableScope *parentScope,
-      const sema::LexicalScope *scope) const;
-
-  /// Look up a bridged private method/accessor entry for \p decl by walking
-  /// \p fromScope's ancestor chain against directBridgeCache_->privateEntries.
-  const DirectBridgeCache::BridgedPrivateEntry *lookupBridgedPrivate(
-      VariableScope *fromScope,
-      const sema::Decl *decl) const;
-#endif
 
   /// Remember that a VariableScope lost its last user.
   void markVariableScopeAsMaybeDead(VariableScope *varScope) {
@@ -2620,20 +2503,15 @@ class Module : public Value {
     }
   }
 
-#ifdef HERMES_ENABLE_DIRECT_BCGEN
-  /// Assign fixed slot indices [0..vs->getVariables().size()) directly on
-  /// \p vs without reordering, asserting that [0..numVisible) are visible and
-  /// [numVisible..size) are hidden, and splice \p vs to the front of
-  /// variableScopes_ to preserve its [assigned..., unassigned...] invariant.
-  void assignFixedSlotIndices(VariableScope *vs, uint32_t numVisible);
-#endif
-
   /// Create the specified global property if it doesn't exist. If it does
   /// exist, its declared property is updated by a logical OR.
   GlobalObjectProperty *addGlobalProperty(Identifier name, bool declared);
 
   /// Create a new literal number of value \p value.
   LiteralNumber *getLiteralNumber(double value);
+
+  /// Create a new literal bits32 of value \p value.
+  LiteralBits32 *getLiteralBits32(uint32_t value);
 
   /// Create a new literal BigInt of value \p value.
   LiteralBigInt *getLiteralBigInt(UniqueString *value);
@@ -2801,6 +2679,19 @@ class Module : public Value {
 
   void setGeneratorsLowered(bool lowered) {
     areGeneratorsLowered_ = lowered;
+  }
+
+  /// \return whether the module can contain raw integers, that is, values,
+  ///   variables or stack locations of type bits32 or a union with it. If not,
+  ///   a pass that is only about them has nothing to do.
+  bool hasRawIntegers() const {
+    return hasRawIntegers_;
+  }
+
+  /// Set whether the module can contain raw integers. Whoever converts the
+  /// first number of a module to a raw integer must set this.
+  void setHasRawIntegers(bool hasRawIntegers) {
+    hasRawIntegers_ = hasRawIntegers;
   }
 
   inline iterator begin() {

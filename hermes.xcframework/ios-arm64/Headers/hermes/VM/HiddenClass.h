@@ -20,6 +20,7 @@
 #include <functional>
 #include <memory>
 #include "llvh/ADT/ArrayRef.h"
+#include "llvh/Support/MathExtras.h"
 
 namespace hermes {
 namespace vm {
@@ -54,7 +55,9 @@ struct ClassFlags {
       /// defined using defineOwnProperty. Array accesses will have to check the
       /// named properties first. The absence of this flag is important as it
       /// indicates that named properties whose name is an integer index don't
-      /// need to be searched for - they don't exist.
+      /// need to be searched for - they don't exist. Never set for an
+      /// ArrayImpl, which holds every element in its indexed storage, nor for a
+      /// typed array, which has no other elements.
       uint32_t hasIndexLikeProperties : 1;
 
       /// There may be a accessor property somewhere in the entire chain of
@@ -68,9 +71,6 @@ struct ClassFlags {
       /// for a typed object, which means it doesn't have any transitions and
       /// the property map must never be null.
       uint32_t typed : 1;
-
-      /// New properties cannot be added.
-      uint32_t noExtend : 1;
 
       /// \c Object.seal() has been invoked on this object, marking all
       /// properties as non-configurable. When \c Sealed is set, \c NoExtend is
@@ -91,6 +91,26 @@ struct ClassFlags {
       /// lazily in cases like preventExtensions. If JSObject::isFrozen() is
       /// called and returns true, this flag will be set by that call.
       uint32_t frozen : 1;
+
+      /// The object is an ArrayImpl in sparse mode; set by
+      /// ArrayImpl::convertToSparse, never cleared.
+      /// This flag, sealed and frozen must be adjacent and in the same byte.
+      /// Shrinking a dense array tests the three together. As a run of bits,
+      /// the mask is a logical immediate on AArch64. In one byte, it is a
+      /// single test of memory on x86-64, as for one flag.
+      uint32_t sparseIndexed : 1;
+
+      /// New properties cannot be added.
+      uint32_t noExtend : 1;
+
+      /// The object is a typed array, which handles every property key that is
+      /// a canonical numeric string itself (ES2026 10.4.5): such a key is never
+      /// a named property of it, and looking for one ends there. This flag will
+      /// not change at runtime.
+      /// It is next to noExtend, and followed by the flags that a search of the
+      /// prototype chain tests, so that each test takes one mask of adjacent
+      /// bits, which is a logical immediate on AArch64.
+      uint32_t isTypedArray : 1;
 
       /// This flag indicates this is a special object whose properties are
       /// managed by C++ code, and not via the standard property storage
@@ -122,8 +142,22 @@ struct ClassFlags {
       /// to avoid an infinite chain.
       uint32_t parentChangeCounter : kParentChangeCounterSize;
 
+      /// This class belongs to exactly one object and is replaced, not
+      /// extended with a child, by every change. It has no parent class and no
+      /// transitions, so its property map cannot be rebuilt. Exclusive with
+      /// dictionaryMode and typed.
+      uint32_t singleOwner : 1;
+
+      /// Set on objects whose structural changes (HiddenClass or parent
+      /// updates) must notify the Runtime via onWatchedObjectChanged(), e.g.
+      /// builtin prototypes backing runtime protector caches such as
+      /// Runtime::arrayIterationFacts.
+      /// Whenever watchedByRuntime is set, isCachedUsingEpoch is set too, so
+      /// code which changes classes needs only one test in the common case.
+      uint32_t watchedByRuntime : 1;
+
       /// Unused bits, tracked explicitly for convenience.
-      uint32_t unusedPadding : 17;
+      uint32_t unusedPadding : 13;
     };
 
     uint32_t _flags;
@@ -138,6 +172,15 @@ struct ClassFlags {
   }
   bool operator!=(ClassFlags f) const {
     return _flags != f._flags;
+  }
+
+  /// \return true if the flags that are set are adjacent bits of one byte, so
+  ///   that testing a class for any of them takes a single instruction (see
+  ///   sparseIndexed). Not constexpr, because a constant expression cannot read
+  ///   a union through another member than the one written.
+  bool isSingleInstructionMask() const {
+    return llvh::isShiftedMask_32(_flags) &&
+        llvh::countTrailingZeros(_flags) / 8 == llvh::Log2_32(_flags) / 8;
   }
 };
 
@@ -179,6 +222,18 @@ struct ClassFlags {
 /// without a parent and placed in "dictionary mode". In that mode the class
 /// is not shared - it belongs to exactly one object - and updates are done "in
 /// place" instead of creating new child classes.
+///
+/// Single-Owner Classes
+/// ====================
+/// A dictionary can be "published" as a single-owner class. Like a dictionary,
+/// it has no parent and belongs to exactly one object. Unlike a dictionary, it
+/// is never mutated, so all property caches can treat it as an ordinary class.
+/// It never gets children: every change allocates a new class (a "replacement")
+/// that takes over the property map, and leaves the old class without a map and
+/// without an owner. The replacement is again a single-owner class, except when
+/// a property is deleted, when property flags are changed in bulk, and when a
+/// limit (\c kDictionaryThreshold or \c parentChangeCounter) is reached: then
+/// it is a dictionary.
 ///
 /// Property Maps
 /// =============
@@ -495,6 +550,12 @@ class HiddenClass final : public GCCell {
     return flags_.dictionaryMode;
   }
 
+  /// \return true if this class belongs to exactly one object and every
+  /// change replaces it. Never true for a dictionary.
+  bool isSingleOwner() const {
+    return flags_.singleOwner;
+  }
+
   /// \return true if new properties can be added to the class.
   bool isExtensible() const {
     return !flags_.noExtend;
@@ -510,6 +571,24 @@ class HiddenClass final : public GCCell {
     return flags_.frozen;
   }
 
+  /// \return true if the class is for an ArrayImpl in sparse mode.
+  bool isSparseIndexed() const {
+    return flags_.sparseIndexed;
+  }
+
+  /// \return true if the class is sealed, or is for an ArrayImpl in sparse
+  ///   mode. This is a single mask test. The mask includes frozen, which
+  ///   implies sealed, because that makes it a run of adjacent bits.
+  bool isSealedOrSparseIndexed() const {
+    ClassFlags mask{};
+    mask.sealed = 1;
+    mask.frozen = 1;
+    mask.sparseIndexed = 1;
+    assert(
+        mask.isSingleInstructionMask() && "shrinking an array does this test");
+    return flags_._flags & mask._flags;
+  }
+
   /// \return true if the class is for a lazy object.
   bool isLazyObject() const {
     return flags_.lazyObject;
@@ -523,6 +602,32 @@ class HiddenClass final : public GCCell {
   /// \return true if the class is for a JS Proxy.
   bool isProxyObject() const {
     return flags_.proxyObject;
+  }
+
+  /// \return true if the class is for a typed array.
+  bool isTypedArray() const {
+    return flags_.isTypedArray;
+  }
+
+  /// \return true if a named property that this class does not have may need
+  ///   more than going on with the prototype: the object is lazy, a HostObject,
+  ///   a Proxy or a typed array. This is a single mask test.
+  bool isSpecialInSearch() const {
+    ClassFlags mask{};
+    mask.isTypedArray = 1;
+    mask.hostObject = 1;
+    mask.lazyObject = 1;
+    mask.proxyObject = 1;
+    return flags_._flags & mask._flags;
+  }
+
+  /// \return true if the object is not extensible, or is a typed array, which
+  ///   cannot have every property. This is a single mask test.
+  bool mayRefuseProperties() const {
+    ClassFlags mask{};
+    mask.noExtend = 1;
+    mask.isTypedArray = 1;
+    return flags_._flags & mask._flags;
   }
 
   /// \return true if the class is frozen.
@@ -559,6 +664,12 @@ class HiddenClass final : public GCCell {
     return flags_.isCachedUsingEpoch;
   }
 
+  /// \return true if structural changes to objects with this HiddenClass must
+  /// notify the Runtime via onWatchedObjectChanged().
+  bool getWatchedByRuntime() const {
+    return flags_.watchedByRuntime;
+  }
+
   /// Mark this HiddenClass as being used by objects cached using the parent
   /// cache epoch mechanism.
   /// \return the resulting class
@@ -577,6 +688,24 @@ class HiddenClass final : public GCCell {
     return HiddenClass::updateClassFlags(selfHandle, runtime, newFlags);
   }
 
+  /// Mark this HiddenClass so structural changes to objects using it notify
+  /// Runtime::onWatchedObjectChanged().
+  /// \pre getIsCachedUsingEpoch() is true.
+  /// \return the resulting class
+  static HiddenClass *markAsWatchedByRuntime(
+      Handle<HiddenClass> selfHandle,
+      Runtime &runtime) {
+    assert(selfHandle->getIsCachedUsingEpoch() && "must be marked as cached");
+    // Set it in place for the same reason as in markAsCachedUsingEpoch().
+    if (selfHandle->isDictionary()) {
+      selfHandle->flags_.watchedByRuntime = 1;
+      return *selfHandle;
+    }
+    ClassFlags newFlags = selfHandle->flags_;
+    newFlags.watchedByRuntime = 1;
+    return HiddenClass::updateClassFlags(selfHandle, runtime, newFlags);
+  }
+
   /// \return The for-in cache if one has been set, otherwise nullptr.
   ArrayStorageSmall *getForInCache(Runtime &runtime) const {
     return forInCache_.get(runtime);
@@ -590,12 +719,48 @@ class HiddenClass final : public GCCell {
     forInCache_.setNull(runtime.getHeap());
   }
 
-  /// Reset the property map, unless this class is in dictionary mode or typed.
+  /// Reset the property map, unless this class is in dictionary mode, typed or
+  /// single-owner, and so could not rebuild it.
   /// May be called by the GC for any HiddenClass not in a Handle.
   void clearPropertyMap(GC &gc) {
-    if (!isDictionary() && !isTyped())
+    if (!isDictionary() && !isTyped() && !isSingleOwner())
       propertyMap_.setNull(gc);
   }
+
+  /// \return the property map, or nullptr if the class has none.
+  DictPropertyMap *getPropertyMapForTest(PointerBase &base) const {
+    return propertyMap_.get(base);
+  }
+
+  /// \return a new cacheable dictionary class with the flags (plus
+  /// dictionaryMode), object parent, property count and properties of
+  /// \p selfHandle, with the same slots and order, whose property map has
+  /// capacity max(capacity, DictPropertyMap::DEFAULT_CAPACITY).
+  /// \p selfHandle keeps its own property map and stays usable. If it has no
+  /// property map, one is first built and cached on it, which allocates and may
+  /// take the map from its parent class.
+  /// Only for the construction of a built-in object in a BuiltinObjectScope.
+  /// \pre \p selfHandle is not a dictionary, typed, lazy or single-owner,
+  ///   and capacity >= selfHandle->getNumProperties().
+  static PseudoHandle<HiddenClass> copyToPresizedDictionary(
+      Handle<HiddenClass> selfHandle,
+      Runtime &runtime,
+      unsigned capacity);
+
+  /// Turn this dictionary into a single-owner class in place: clear
+  /// dictionaryMode and dictionaryNoCacheMode, set singleOwner.
+  /// Only for the construction of a built-in object in a BuiltinObjectScope.
+  /// \pre isDictionary() && getNumProperties() <= kDictionaryThreshold.
+  void publishAsSingleOwner();
+
+  /// Clear dictionaryNoCacheMode in place.
+  /// Only for the construction of a built-in object in a BuiltinObjectScope.
+  /// It is unsafe unless no property cache has recorded the class: deletes and
+  /// attribute changes modify a non-cacheable dictionary in place, so an older
+  /// cache entry for it would be stale. That is known inside such a scope, but
+  /// not elsewhere.
+  /// \pre isDictionary().
+  void makeDictionaryCacheable();
 
   /// An opaque class representing a reference to a valid property in the
   /// property map.
@@ -645,6 +810,16 @@ class HiddenClass final : public GCCell {
   static llvh::Optional<NamedPropertyDescriptor>
   findPropertyNoAlloc(HiddenClass *self, PointerBase &base, SymbolID name);
 
+  /// Look \p name up among the own properties of \p clazz without
+  /// allocating: in the property map if the class has one, else by
+  /// findPropertyNoAlloc's walk of the transition chain.
+  /// \return true and fill \p desc if found.
+  static bool findOwnPropertyNoAlloc(
+      HiddenClass *clazz,
+      PointerBase &base,
+      SymbolID name,
+      NamedPropertyDescriptor &desc);
+
   /// An optimistic fast path for \c findProperty(). If there is an allocated
   /// property map, this will return an OptValue containing either true or
   /// false. If there was no allocated property map, this returns llvh::None. If
@@ -680,6 +855,18 @@ class HiddenClass final : public GCCell {
       SymbolID name,
       PropertyFlags propertyFlags,
       MutableHandle<HiddenClass> out);
+
+  /// Add a new property to the class of a built-in object under construction in
+  /// a BuiltinObjectScope, in place. Aborts if the property map is full. Does
+  /// not allocate.
+  /// \pre \p self is a dictionary, and \p name is not a property of it and is
+  ///   not index-like.
+  /// \return the slot of the new property.
+  static SlotIndex addBuiltinProperty(
+      HiddenClass *self,
+      Runtime &runtime,
+      SymbolID name,
+      PropertyFlags propertyFlags);
 
   /// Update an existing property's flags and return the resulting class.
   /// \param pos is the position of the property into the property map.
@@ -727,6 +914,14 @@ class HiddenClass final : public GCCell {
 
   /// Update the ClassFlags and return the new HiddenClass.
   /// Updates the transition table to cache the new HiddenClass.
+  /// Dictionaries and single-owner classes have no transitions:
+  /// * A dictionary that is not cacheable is updated in place, without
+  ///   allocating.
+  /// * A dictionary that is cacheable is replaced with a copy that is not, and
+  ///   a single-owner class with another one. The flags of \p selfHandle do not
+  ///   change, but its property map moves to the copy, after the last
+  ///   allocation. So the caller must store the copy in the object before it
+  ///   allocates.
   static HiddenClass *updateClassFlags(
       Handle<HiddenClass> selfHandle,
       Runtime &runtime,
@@ -842,6 +1037,47 @@ class HiddenClass final : public GCCell {
       Runtime &runtime,
       bool noCache = false);
 
+  /// \return a new single-owner class with the flags, object parent and
+  /// property count of \p selfHandle and no parent class, to which the
+  /// property map of \p selfHandle has been moved. \p selfHandle is left
+  /// without a map. The for-in cache is not carried over.
+  /// After this returns, nothing may allocate until the owner of \p selfHandle
+  /// has the new class: a collection must not find an object whose class has
+  /// neither a map nor a parent to rebuild it from.
+  static PseudoHandle<HiddenClass> replaceSingleOwner(
+      Handle<HiddenClass> selfHandle,
+      Runtime &runtime);
+
+  /// Implement seal() and freeze() for a single-owner \p selfHandle with one
+  /// replacement.
+  /// \param freeze if true, also make data properties non-writable and mark
+  ///   the class as frozen.
+  /// \return the resulting class.
+  static HiddenClass *sealOrFreezeSingleOwner(
+      Handle<HiddenClass> selfHandle,
+      Runtime &runtime,
+      bool freeze);
+
+  /// Add a new property to \p selfHandle itself, which must be a dictionary or
+  /// a replacement that is not the class of any object yet.
+  /// \param[out] out receives \p selfHandle on success and may alias it.
+  /// \return the index of the new property.
+  static CallResult<SlotIndex> addPropertyInPlace(
+      Handle<HiddenClass> selfHandle,
+      Runtime &runtime,
+      SymbolID name,
+      PropertyFlags propertyFlags,
+      MutableHandle<HiddenClass> out);
+
+  /// Out-of-line path of addProperty for a single-owner \p selfHandle. \p out
+  /// may alias \p selfHandle.
+  LLVM_ATTRIBUTE_NOINLINE static CallResult<SlotIndex> addPropertySingleOwner(
+      Handle<HiddenClass> selfHandle,
+      Runtime &runtime,
+      SymbolID name,
+      PropertyFlags propertyFlags,
+      MutableHandle<HiddenClass> out);
+
   /// Out-of-line slow path of addProperty for a class-mode \p selfHandle with
   /// no existing transition: either converts to a dictionary or allocates a
   /// new child class. \p out may alias \p selfHandle.
@@ -895,6 +1131,10 @@ class HiddenClass final : public GCCell {
 #endif
 
  private:
+  /// \return isDictionary() || isSingleOwner(), with a single test of the flags
+  /// word.
+  inline bool isDictionaryOrSingleOwner() const;
+
   /// Computes the updated class flags for a class with flags \p flags for when
   /// a property is added or updated with property flags \p pf and based on
   /// whether a new index like property has been added.
@@ -945,6 +1185,10 @@ inline OptValue<bool> HiddenClass::tryFindPropertyFast(
     PointerBase &base,
     SymbolID name,
     NamedPropertyDescriptor &desc) {
+  // Without this, a replaced class with no properties would answer false below.
+  assert(
+      !(self->isSingleOwner() && !self->propertyMap_) &&
+      "property lookup in a replaced single-owner class");
   if (LLVM_LIKELY(self->propertyMap_)) {
     auto found =
         DictPropertyMap::find(self->propertyMap_.getNonNull(base), name);
@@ -959,6 +1203,14 @@ inline OptValue<bool> HiddenClass::tryFindPropertyFast(
   }
   return llvh::None;
 }
+
+inline bool HiddenClass::isDictionaryOrSingleOwner() const {
+  ClassFlags mask;
+  mask.dictionaryMode = 1;
+  mask.singleOwner = 1;
+  return flags_._flags & mask._flags;
+}
+
 inline ClassFlags HiddenClass::computeFlags(
     ClassFlags flags,
     PropertyFlags pf,
@@ -1038,8 +1290,9 @@ inline void HiddenClass::staticAsserts() {
 }
 
 /// The key of a class in its parent's parentTransitionMap_ is its object
-/// parent. It never changes, because classes in the map are not dictionaries,
-/// and only dictionaries update their object parent in place.
+/// parent. It never changes, because classes in the map are neither
+/// dictionaries nor single-owner classes, and only those have their object
+/// parent set in place.
 template <>
 struct WeakValueObjectMapKey<HiddenClass> {
   /// \return the object parent of \p clazz, which may be null.

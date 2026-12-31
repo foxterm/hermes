@@ -329,7 +329,9 @@ enum : uint32_t {
   kObjectOrNullId,
   /// Object | Undefined (ES5 new.target).
   kObjectOrUndefId,
-  _kLastUnionId = kObjectOrUndefId,
+  /// Int32 | Uint32.
+  kInt32OrUint32Id,
+  _kLastUnionId = kInt32OrUint32Id,
 
   /// IDs below this are reserved for well-known types.
   kFirstDynamicId = 32,
@@ -559,13 +561,33 @@ class Type {
   static constexpr Type createNumber() {
     return Type(kNumberId);
   }
-  /// Alias for createNumber().
+  /// The integer types are subsets of number. -0, NaN and the infinities are in
+  /// none of them. They say what the value is, not how it is represented: an
+  /// integer is a double like every other number. An instruction must have an
+  /// integer type only because of its operation and operands, never because of
+  /// its place, e.g. after a branch that tests the value (see
+  /// replaceWithIdentical()).
+  /// \return the integers in [-2^31, 2^31 - 1].
   static constexpr Type createInt32() {
-    return createNumber();
+    return Type(kInt32Id);
   }
-  /// Alias for createNumber().
+  /// \return the integers in [0, 2^32 - 1]. See createInt32().
   static constexpr Type createUint32() {
-    return createNumber();
+    return Type(kUint32Id);
+  }
+  /// \return the integers in [0, 2^31 - 1], which are in both int32 and
+  ///   uint32. See createInt32().
+  static constexpr Type createUInt31() {
+    return Type(kUInt31Id);
+  }
+  /// 32 raw bits, for example an unboxed integer. They are not a JavaScript
+  /// value and have no sign: an instruction for which that matters says how it
+  /// reads them. In a union they are extended with zeros to 64 bits, which
+  /// gives them the tag of a number. So bits32 cannot be in a union with a
+  /// number. Neither can it be in one with empty or uninit, which nothing
+  /// needs, because raw bits always have a value.
+  static constexpr Type createBits32() {
+    return Type(kBits32Id);
   }
   static constexpr Type createBigInt() {
     return Type(kBigIntId);
@@ -634,8 +656,15 @@ class Type {
   constexpr bool isObjectType() const {
     return id_ == kObjectId;
   }
+  /// \return whether this is number or one of the other types that hold only
+  ///   numbers: int32, uint32, uint31 and int32|uint32.
   constexpr bool isNumberType() const {
-    return id_ == kNumberId;
+    return id_ == kNumberId || id_ == kInt32Id || id_ == kUint32Id ||
+        id_ == kUInt31Id || id_ == kInt32OrUint32Id;
+  }
+  /// \return whether this is exactly bits32, and not a union with it.
+  constexpr bool isBits32Type() const {
+    return id_ == kBits32Id;
   }
   constexpr bool isBigIntType() const {
     return id_ == kBigIntId;
@@ -1049,6 +1078,9 @@ class TypeContext {
 
   /// \return true if \p t can represent a Number value.
   bool canBeNumber(Type t) const;
+
+  /// \return true if \p t is bits32 or a union with it.
+  bool canBeBits32(Type t) const;
   /// \return true if \p t can represent a String value.
   bool canBeString(Type t) const;
   /// \return true if \p t can represent an Object value.
@@ -1076,15 +1108,15 @@ class TypeContext {
   /// \return true if any of the types in \p t are primitive.
   bool canBePrimitive(Type t) const;
 
-  /// \return true if a class field of type \p t must be stored uninitialized
-  /// and IDZ-checked on load because it has no representable literal default.
-  /// True for object types and symbol; false for non-symbol primitives (which
-  /// default to 0/""/false/0n/undefined/null) and for any (defaults to
-  /// undefined).
+  /// \return true if a class field or typed variable of type \p t must be
+  /// stored uninitialized and IDZ-checked on load because it has no
+  /// representable literal default. True for object types and symbol; false for
+  /// non-symbol primitives (which default to 0/""/false/0n/undefined/null), for
+  /// bits32 (defaults to 0) and for any (defaults to undefined).
   bool isIDZType(Type t) const;
 
   /// \return true if \p t is not referenced by a pointer
-  /// (Number, Boolean, Null, Undefined only). Returns false for NoType.
+  /// (Number, Boolean, Null, Undefined, Bits32 only). Returns false for NoType.
   bool isNonPtr(Type t) const;
 
   /// \return true if \p t is statically known to be exactly one JavaScript
@@ -1182,6 +1214,20 @@ class TypeContext {
   /// \return the TypeKind of the type. For unions, returns the kind of the
   /// first arm. For NoType, returns TypeKind::NoType.
   TypeKind getFirstKind(Type t) const;
+
+  /// \return \p t with its number part, if it has one, replaced by all of
+  ///   number, e.g. undefined|number for undefined|uint31. For code that must
+  ///   not depend on which numbers a value can be.
+  Type widenToNumber(Type t);
+
+  /// \return \p t with bits32 instead of its number part, or \p t if it has
+  ///   none, e.g. undefined|bits32 for undefined|int32.
+  Type numberToBits32(Type t);
+
+  /// \return \p t with \p numberTy instead of bits32, or \p t if it does not
+  ///   contain bits32, e.g. undefined|uint32 for undefined|bits32.
+  /// \param numberTy a type that contains only numbers.
+  Type bits32ToNumber(Type t, Type numberTy);
 
   /// Print the human-readable type name to \p OS. Leaf kinds print their name
   /// (e.g. "number"). Unions print pipe-separated arms (e.g. "number|string").

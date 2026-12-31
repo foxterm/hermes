@@ -8,6 +8,7 @@
 #ifndef HERMES_VM_OPERATIONS_H
 #define HERMES_VM_OPERATIONS_H
 
+#include "hermes/FrontEndDefs/Typeof.h"
 #include "hermes/VM/BigIntPrimitive.h"
 #include "hermes/VM/CallResult.h"
 #include "hermes/VM/InternalProperty.h"
@@ -17,6 +18,8 @@
 #include "hermes/VM/SymbolID.h"
 
 #include "llvh/ADT/SmallVector.h"
+
+#include <cmath>
 
 namespace hermes {
 namespace vm {
@@ -46,6 +49,34 @@ CallResult<HermesValue> ordinaryToPrimitive(
 
 /// ES5.1 9.2
 bool toBoolean(HermesValue value);
+
+/// ES5.1 9.2, deciding inline the values whose truthiness is in their tag
+/// bits, and calling toBoolean() for the rest:
+/// - a double: false for +0, -0 and NaN, true otherwise;
+/// - by extended tag: undefined and null are false, a bool is its value, a
+///   symbol and an object are true (bool and symbol share a tag, so the
+///   payload is read as a bool only after the extended tag says it is one);
+/// - anything else (strings, BigInts, and Empty, Invalid and RawHV32, which
+///   are not JS values) goes to toBoolean().
+inline bool toBooleanInline(HermesValue v) {
+  if (v.isDouble()) {
+    double m = v.getDouble();
+    return m != 0 && m == m;
+  }
+  switch (v.getETag()) {
+    case HermesValue::ETag::Undefined:
+    case HermesValue::ETag::Null:
+      return false;
+    case HermesValue::ETag::Bool:
+      return v.getBool();
+    case HermesValue::ETag::Symbol:
+    case HermesValue::ETag::Object1:
+    case HermesValue::ETag::Object2:
+      return true;
+    default:
+      return toBoolean(v);
+  }
+}
 
 /// ES5.1 9.3
 CallResult<HermesValue> toNumber_RJS(Runtime &runtime, Handle<> valueHandle);
@@ -218,6 +249,27 @@ abstractEqualityTest_RJS(Runtime &runtime, Handle<> xHandle, Handle<> yHandle);
 /// ES5.1 11.9.6
 bool strictEqualityTest(HermesValue x, HermesValue y);
 
+/// ES5.1 11.9.6, deciding inline everything but two strings or two BigInts
+/// in different cells, which go to strictEqualityTest(). In order:
+/// 1. identical bits: equal unless the value is a NaN (of any sign or
+///    payload);
+/// 2. two doubles: compared by value, so +0 equals -0;
+/// 3. different tags, or a tag other than string and BigInt: not equal,
+///    since the bits differ and only strings and BigInts compare by content;
+/// 4. two strings or two BigInts: strictEqualityTest().
+/// These are the same decisions as _sh_ljs_strict_equal_inline().
+inline bool strictEqualityTestInline(HermesValue x, HermesValue y) {
+  if (x.getRaw() == y.getRaw())
+    return !x.isDouble() || !std::isnan(x.getDouble());
+  if (x.isDouble() && y.isDouble())
+    return x.getDouble() == y.getDouble();
+  HermesValue::Tag tag = x.getTag();
+  if (tag != y.getTag() ||
+      (tag != HermesValue::Tag::Str && tag != HermesValue::Tag::BigInt))
+    return false;
+  return strictEqualityTest(x, y);
+}
+
 /// Convert a string to a uniqued property name, stored in \p out (which must
 /// be a rooted slot, e.g. a PinnedValue<SymbolID> in the caller's Locals).
 inline ExecutionStatus stringToSymbolID(
@@ -254,6 +306,25 @@ HermesValue typeOf(Runtime &runtime, Handle<> valueHandle);
 
 /// \return true if the type of \p arg corresponds to the flag in \p types.
 bool matchTypeOfIs(HermesValue arg, TypeOfIsTypes types);
+
+/// The part of isCanonicalNumericString() for a string whose first character
+/// does not rule it out.
+bool isCanonicalNumericStringSlowPath(StringView str);
+
+/// \return true if CanonicalNumericIndexString (ES2026 7.1.21) returns a number
+///   for \p str: it is "-0", or a string that converting a number to a string
+///   gives. Does not allocate.
+inline bool isCanonicalNumericString(StringView str) {
+  if (LLVM_UNLIKELY(str.length() == 0))
+    return false;
+  // The first character rules out nearly every property name: it can only be
+  // that of a number, "NaN" or "Infinity".
+  const char16_t first = str[0];
+  return LLVM_UNLIKELY(
+             (first >= u'0' && first <= u'9') || first == u'-' ||
+             first == u'I' || first == u'N') &&
+      isCanonicalNumericStringSlowPath(str);
+}
 
 /// toArrayIndex where we have the StringView.
 /// Useful if we don't want to materialize a StringPrimitive for a lazy
@@ -477,18 +548,32 @@ ExecutionStatus iteratorCloseAndRethrow(
     Runtime &runtime,
     Handle<JSObject> iterator);
 
+/// Check whether iterating over \p arr only reads its elements by index, i.e.
+/// whether GetIterator(arr) would call the builtin Array.prototype.values and
+/// then get the builtin %ArrayIteratorPrototype%.next. Such an iteration can
+/// use an index instead of an iterator object. Changing `next` later does not
+/// affect it, because an iteration gets `next` only once.
+/// Does not run JS.
+bool canIterateArrayByIndex(Runtime &runtime, Handle<JSArray> arr);
+
+/// Check whether %ArrayIteratorPrototype%.next is the builtin. This is the part
+/// of canIterateArrayByIndex() for a caller that has already got
+/// arr[Symbol.iterator], which it must not get or check again, because a getter
+/// may return something else the next time. Does not run JS.
+bool isArrayIteratorNextBuiltin(Runtime &runtime);
+
+/// Close an iteration of \p array by index, i.e. call the `return` method of an
+/// array iterator at \p index if array iterators have one.
+/// \param index the index of the next element, or undefined if the iteration is
+///   complete, in which case nothing is done.
+ExecutionStatus
+closeArrayIterationByIndex(Runtime &runtime, Handle<> index, Handle<> array);
+
 /// This function combines ES2023 7.4.12 IterableToList and 7.3.18
 /// CreateArrayFromList into one API.
 CallResult<PseudoHandle<JSArray>> iterableToArray(
     Runtime &runtime,
     Handle<HermesValue> items);
-
-/// Some types of errors are considered "uncatchable" by the VM.
-/// If any native code wants to catch an error, it needs to check that the value
-/// is catchable first.
-/// \return true if the HermesValue is something that can be caught in a catch
-/// block.
-bool isUncatchableError(HermesValue value);
 
 /// Create the hidden class of the objects createIterResultObject() returns:
 /// own data properties "value" and "done", in that order, added to the root
@@ -647,8 +732,7 @@ CallResult<HermesValue> stringToBigInt(Runtime &runtime, Handle<> value);
 // ES2022 21.2.3 Properties of the BigInt Prototype Object - thisBigIntValue
 CallResult<HermesValue> thisBigIntValue(Runtime &runtime, Handle<> value);
 
-/// Set the read-only length and raw properties on \p templateObj and \p rawObj.
-/// Seal both objects.
+/// Set the \c raw property of \p templateObj to \p rawObj and freeze both.
 /// Intended to be called from GetTemplateObject methods after both objects
 /// have already been populated.
 ExecutionStatus setTemplateObjectProps(

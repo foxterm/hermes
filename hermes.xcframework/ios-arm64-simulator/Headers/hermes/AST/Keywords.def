@@ -113,13 +113,10 @@ HERMES_KEYWORD(Assert, "assert")
 HERMES_KEYWORD(UseStaticBuiltin, "use static builtin")
 
 #if HERMES_PARSE_FLOW
-HERMES_KEYWORD(Keyof, "keyof")
-HERMES_KEYWORD(Declare, "declare")
 HERMES_KEYWORD(Proto, "proto")
 HERMES_KEYWORD(Opaque, "opaque")
 HERMES_KEYWORD(FlowPlus, "plus")
 HERMES_KEYWORD(FlowMinus, "minus")
-HERMES_KEYWORD(Module, "module")
 HERMES_KEYWORD(Exports, "exports")
 HERMES_KEYWORD(ES, "ES")
 HERMES_KEYWORD(CommonJS, "CommonJS")
@@ -134,7 +131,6 @@ HERMES_KEYWORD(MappedTypeOptional, "Optional")
 HERMES_KEYWORD(MappedTypePlusOptional, "PlusOptional")
 HERMES_KEYWORD(MappedTypeMinusOptional, "MinusOptional")
 HERMES_KEYWORD(Checks, "%checks")
-HERMES_KEYWORD(FlowAsserts, "asserts")
 HERMES_KEYWORD(Implies, "implies")
 HERMES_KEYWORD(Component, "component")
 HERMES_KEYWORD(Renders, "renders")
@@ -145,19 +141,29 @@ HERMES_KEYWORD(Match, "match")
 HERMES_KEYWORD(Underscore, "_")
 HERMES_KEYWORD(Record, "record")
 HERMES_KEYWORD(Writeonly, "writeonly")
-HERMES_KEYWORD(Out, "out")
 #endif
 
 #if HERMES_PARSE_TS
 HERMES_KEYWORD(Readonly, "readonly")
 HERMES_KEYWORD(Never, "never")
 HERMES_KEYWORD(Unknown, "unknown")
+HERMES_KEYWORD(Unique, "unique")
+HERMES_KEYWORD(Abstract, "abstract")
+HERMES_KEYWORD(Override, "override")
+HERMES_KEYWORD(Satisfies, "satisfies")
+HERMES_KEYWORD(Global, "global")
+HERMES_KEYWORD(Require, "require")
 #endif
 
 #if HERMES_PARSE_FLOW || HERMES_PARSE_TS
+HERMES_KEYWORD(Keyof, "keyof")
 HERMES_KEYWORD(Namespace, "namespace")
 HERMES_KEYWORD(Is, "is")
 HERMES_KEYWORD(Infer, "infer")
+HERMES_KEYWORD(Asserts, "asserts")
+HERMES_KEYWORD(Declare, "declare")
+HERMES_KEYWORD(Module, "module")
+HERMES_KEYWORD(Out, "out")
 #endif
 
 #undef HERMES_KEYWORD

@@ -10,14 +10,14 @@
 
 #include <cstdint>
 
+#if defined(HERMESVM_PROFILER_JSFUNCTION) || \
+    defined(HERMESVM_PROFILER_OPCODE) || defined(HERMESVM_PROFILER_NATIVECALL)
+
 #if defined(__i386__) || defined(__x86_64__)
 #include <x86intrin.h>
 #endif
 
 namespace hermes {
-
-#if defined(HERMESVM_PROFILER_JSFUNCTION) || \
-    defined(HERMESVM_PROFILER_OPCODE) || defined(HERMESVM_PROFILER_NATIVECALL)
 
 inline uint64_t rdtsc() {
 #if defined(__i386__) || defined(__x86_64__)
@@ -42,9 +42,9 @@ inline uint64_t rdtsc() {
 #endif
 }
 
-#endif
-
 } // namespace hermes
+
+#endif
 
 #ifdef HERMESVM_PROFILER_OPCODE
 
@@ -53,7 +53,7 @@ inline uint64_t rdtsc() {
   unsigned curOpcode = (unsigned)OpCode::Call;
 
 #define RECORD_OPCODE_START_TIME               \
-  curOpcode = (unsigned)ip->opCode;            \
+  curOpcode = (unsigned)ip->getOpCode();       \
   runtime.opcodeExecuteFrequency[curOpcode]++; \
   startTime = hermes::rdtsc();
 

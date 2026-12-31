@@ -251,6 +251,8 @@ static inline void _sh_check_native_stack_overflow_inline(
 /// Register, initialize and execute a main function of the unit returned by the
 /// given creator function. The unit is freed when the runtime is destroyed.
 /// Execution of the unit initialization code might throw a JS exception.
+/// It does not preserve the current IP: use _sh_unit_init_guarded() if there
+/// can be bytecode frames on the stack.
 SHERMES_EXPORT SHLegacyValue
 _sh_unit_init(SHRuntime *shr, SHUnitCreator unitCreator);
 
@@ -481,6 +483,10 @@ SHERMES_EXPORT SHLegacyValue _sh_catch(
 /// Like _sh_catch, but doesn't update shCurJmpBuf because that's handled at the
 /// function-level by running _sh_end_try before returning or throwing out of
 /// the function, and does not clear/return the thrown value.
+///
+/// This is for the handlers of JavaScript code. It does not return if
+/// JavaScript must not catch the error, e.g. because the time limit was
+/// exceeded. Then it does what _sh_end_try does and throws the error again.
 ///
 /// \param frame the value that should be set to the current frame
 ///     (Runtime::currentFrame_).
@@ -841,6 +847,39 @@ static inline SHLegacyValue _sh_ljs_get_by_id_rjs_inline(
   return _sh_ljs_get_by_id_rjs(shr, source, symID, propCacheEntry);
 }
 
+/// \return the length of the string \p v in 16-bit characters, masking off
+/// the uniqued and hash flags stored in the same word.
+/// \pre \p v is a string.
+static inline uint32_t _sh_ljs_string_length(SHLegacyValue v) {
+  assert(_sh_ljs_is_string(v) && "v must be a string");
+  return ((SHStringPrimitive *)_sh_ljs_get_pointer(v))->lengthAndFlags &
+      SH_STRING_LENGTH_MASK;
+}
+
+/// Inline fast path for a `length` read by ID (\p symID is `length`): the
+/// cache check of _sh_ljs_get_by_id_rjs_inline for an object, the string's
+/// length for a string, and the out-of-line implementation otherwise. An
+/// object receiver pays no string test.
+/// \pre propCacheEntry is not null.
+static inline SHLegacyValue _sh_ljs_get_length_rjs_inline(
+    SHRuntime *shr,
+    const SHLegacyValue *source,
+    SHSymbolID symID,
+    SHReadPropertyCacheEntry *propCacheEntry) {
+  assert(propCacheEntry && "propCacheEntry must not be null");
+  if (SH_LIKELY(_sh_ljs_is_object(*source))) {
+    SHJSObject *sourceCell = (SHJSObject *)_sh_ljs_get_pointer(*source);
+    SHCompressedPointer clazzPtr = {.raw = sourceCell->clazz};
+    if (SH_LIKELY(propCacheEntry->clazz == clazzPtr.raw)) {
+      uint16_t slot = propCacheEntry->_slot16 & 0xffff;
+      return _sh_prload_inline(shr, *source, slot);
+    }
+  } else if (_sh_ljs_is_string(*source)) {
+    return _sh_ljs_double(_sh_ljs_string_length(*source));
+  }
+  return _sh_ljs_get_by_id_rjs(shr, source, symID, propCacheEntry);
+}
+
 SHERMES_EXPORT SHLegacyValue _sh_ljs_get_by_id_with_receiver_rjs(
     SHRuntime *shr,
     const SHLegacyValue *source,
@@ -1193,6 +1232,25 @@ static inline double _sh_mod_uint32(uint32_t a, uint32_t b) {
   return (double)(a % b);
 }
 
+/// \return fmod(a, b).
+static inline SH_READNONE double _sh_fmod(double a, double b) {
+#ifdef __clang__
+  // If clang (as of version 21) knows that a is not infinite and b is not 0, it
+  // assumes that the result is a number. But a or b can be NaN, and then
+  // anything comes out. So hide what is known about b. This costs nothing.
+#if defined(__SSE2__)
+  __asm__("" : "+x"(b));
+#elif defined(__aarch64__) || (defined(__arm__) && defined(__VFP_FP__))
+  __asm__("" : "+w"(b));
+#else
+  // There is no name for a floating-point register here.
+  if (a != a || b != b)
+    return a + b;
+#endif
+#endif
+  return fmod(a, b);
+}
+
 static inline SH_READNONE double _sh_mod_double(double a, double b) {
   uint32_t aUint, bUint;
   bool aIsUint = sh_tryfast_f64_to_u32(a, aUint);
@@ -1205,7 +1263,7 @@ static inline SH_READNONE double _sh_mod_double(double a, double b) {
   }
 
   // Actually have to do the double operation.
-  return fmod(a, b);
+  return _sh_fmod(a, b);
 }
 
 SHERMES_EXPORT SHLegacyValue
@@ -1563,9 +1621,10 @@ SHERMES_EXPORT SHLegacyValue _sh_ljs_get_next_pname_rjs(
     SHLegacyValue *index,
     SHLegacyValue *size);
 
-/// If \p src is an array with an unmodified [Symbol.iterator], return 0. Else
-/// return the Symbol.iterator property of \p src and update \p src in place to
-/// the .next() method on the iterator.
+/// If \p src is an array with an unmodified [Symbol.iterator] and
+/// %ArrayIteratorPrototype%.next is unmodified, return 0. Else call the
+/// [Symbol.iterator] method of \p src, update \p src in place to the .next()
+/// method of the resulting iterator, and return the iterator.
 SHERMES_EXPORT SHLegacyValue
 _sh_ljs_iterator_begin_rjs(SHRuntime *shr, SHLegacyValue *src);
 
@@ -1578,11 +1637,14 @@ SHERMES_EXPORT SHLegacyValue _sh_ljs_iterator_next_rjs(
     SHLegacyValue *iteratorOrIdx,
     const SHLegacyValue *srcOrNext);
 
-/// If the given iterator is an object, call iterator.return(), ignoring
-/// catchable exceptions if ignoreExceptions is true.
+/// Close the given iterator by calling its return() method, if it has one,
+/// ignoring catchable exceptions if ignoreExceptions is true. \p srcOrNext is
+/// as in \c _sh_ljs_iterator_next_rjs. Closing an exhausted iterator does
+/// nothing.
 SHERMES_EXPORT void _sh_ljs_iterator_close_rjs(
     SHRuntime *shr,
     const SHLegacyValue *iteratorOrIdx,
+    const SHLegacyValue *srcOrNext,
     bool ignoreExceptions);
 
 SHERMES_EXPORT SHLegacyValue
@@ -1668,6 +1730,49 @@ static inline uint32_t _sh_to_uint32_double(double d) {
   }
 
   return (uint32_t)_sh_to_int32_double_slow_path(d);
+}
+
+/// Convert \p d to a raw integer, the 32 bits that ToInt32 and ToUint32 have in
+/// common. Unlike for the two functions above, all numbers in the range of
+/// int32 or uint32 are fast.
+static inline uint32_t _sh_to_bits_double(double d) {
+#ifndef __ARM_FEATURE_JCVT
+  // With 64 bits, one conversion covers both ranges.
+  if (!HERMES_TRYFAST_F64_TO_64_IS_FAST) {
+    int32_t asSigned;
+    if (SH_LIKELY(sh_tryfast_f64_to_i32(d, asSigned)))
+      return (uint32_t)asSigned;
+    uint32_t asUnsigned;
+    if (SH_LIKELY(sh_tryfast_f64_to_u32(d, asUnsigned)))
+      return asUnsigned;
+    return (uint32_t)_sh_to_int32_double_slow_path(d);
+  }
+#endif
+  return (uint32_t)_sh_to_int32_double(d);
+}
+
+/// \return whether the conversion of \p d to an integer gave \p res exactly,
+/// and \p d is not -0. An undefined is accepted too: the optimizer can convert
+/// a variable where it has no value yet. Then nothing uses the result.
+static inline bool _sh_is_exact_or_undefined(double d, double res) {
+  SHLegacyValue v = _sh_ljs_double(d);
+  return v.raw == _sh_ljs_double(res).raw || _sh_ljs_is_undefined(v);
+}
+
+/// Convert \p d, which must be an integer in the range of int32 and not -0, to
+/// a raw integer. The result for another value is unspecified, but not
+/// undefined behavior.
+static inline uint32_t _sh_int32_to_bits(double d) {
+  int32_t res = _sh_tryfast_f64_to_i32_cvt(d);
+  assert(_sh_is_exact_or_undefined(d, res) && "the number is not an int32");
+  return (uint32_t)res;
+}
+
+/// The same for the range of uint32.
+static inline uint32_t _sh_uint32_to_bits(double d) {
+  uint32_t res = _sh_tryfast_f64_to_u32_cvt(d);
+  assert(_sh_is_exact_or_undefined(d, res) && "the number is not a uint32");
+  return res;
 }
 
 /// Store a property into direct storage.
@@ -1814,7 +1919,7 @@ static inline void _sh_prstore_string(
   }
 }
 
-/// Throw an array out-of-bounds error.
+/// Throw the error for loading an element that is out of bounds.
 SHERMES_EXPORT SH_ATTRIBUTE_NORETURN void _sh_throw_array_oob(SHRuntime *shr);
 
 /// Out-of-line implementation for loading the element at \p index from the
@@ -1822,12 +1927,23 @@ SHERMES_EXPORT SH_ATTRIBUTE_NORETURN void _sh_throw_array_oob(SHRuntime *shr);
 SHERMES_EXPORT SHLegacyValue
 _sh_fastarray_load(SHRuntime *shr, SHLegacyValue *array, double index);
 
+/// The same for an \p index that is a raw integer.
+SHERMES_EXPORT SHLegacyValue
+_sh_fastarray_load_u32(SHRuntime *shr, SHLegacyValue *array, uint32_t index);
+
 /// Store \p storedValue to the FastArray \p array at \p index.
 SHERMES_EXPORT void _sh_fastarray_store(
     SHRuntime *shr,
     const SHLegacyValue *storedValue,
     SHLegacyValue *array,
     double index);
+
+/// The same for an \p index that is a raw integer.
+SHERMES_EXPORT void _sh_fastarray_store_u32(
+    SHRuntime *shr,
+    const SHLegacyValue *storedValue,
+    SHLegacyValue *array,
+    uint32_t index);
 
 /// Push the given element \p pushedValue onto the given fast array \p array.
 SHERMES_EXPORT void _sh_fastarray_push(

@@ -19,6 +19,7 @@
 #include "hermes/VM/HermesValue.h"
 #include "hermes/VM/InterpreterState.h"
 #include "hermes/VM/RuntimeModule.h"
+#include "hermes/VM/StackFrame.h"
 #include "hermes/VM/static_h.h"
 #include "llvh/ADT/DenseSet.h"
 #include "llvh/ADT/MapVector.h"
@@ -27,6 +28,7 @@
 #include <atomic>
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace hermes {
 namespace vm {
@@ -114,14 +116,10 @@ class Debugger {
   /// These are typically cleared immediately after breaking.
   std::vector<Breakpoint> tempBreakpoints_{};
 
-  /// One-shot breakpoints that are used for restoring breakpoint after using \p
-  /// processInstUnderDebuggerOpCode(). These are cleared immediately after
-  /// breaking.
-  std::vector<Breakpoint> restorationBreakpoints_{};
-
   /// Physical breakpoint location.
   struct BreakpointLocation {
-    /// Opcode that was replaced.
+    /// First byte of the instruction, which was replaced. For an instruction
+    /// in the second level of opcodes this is the prefix.
     hbc::opcode_atom_t opCode;
 
     /// If this location has user breakpoint(s) set, their IDs are stored here
@@ -131,10 +129,6 @@ class Debugger {
 
     /// Whether this location has an on-load breakpoint set.
     bool onLoad{false};
-    /// Whether this location has a Step breakpoint set.
-    bool hasStepBreakpoint{false};
-    /// Whether this location has a Restoration breakpoint set.
-    bool hasRestorationBreakpoint{false};
 
     /// This is the set of callStackDepths at which we are supposed to stop
     /// on this breakpoint for Step breakpoints.
@@ -148,6 +142,11 @@ class Debugger {
     llvh::DenseSet<uint32_t> callStackDepths{};
 
     BreakpointLocation(hbc::opcode_atom_t opCode) : opCode(opCode) {}
+
+    /// \return whether this location has a Step breakpoint set.
+    bool hasStepBreakpoint() const {
+      return !callStackDepths.empty();
+    }
 
     /// Total number of logical breakpoints set at this location.
     uint32_t count() const {
@@ -177,34 +176,24 @@ class Debugger {
   /// and the debugger should stop on entering any code blocks.
   bool pauseOnAllCodeBlocks_{false};
 
-  /// Similar to \p pauseOnAllCodeBlocks_, except this flag specifically
-  /// indicates whether Restoration breakpoint should be created. This can be
-  /// set at the same time as \p pauseOnAllCodeBlocks_. If both are set, then in
-  /// \p setEntryBreakpointForCodeBlock(), both a Step breakpoint and a
-  /// Restoration breakpoint will be created at the same location. In \p
-  /// runDebugger(), the Restoration breakpoint will be handled first and be
-  /// cleared out, then if there is a Step breakpoint due to \p
-  /// pauseOnAllCodeBlocks_, that will be handled as if the Restoration
-  /// breakpoint was never there.
-  bool pauseOnAllCodeBlocksToRestoreBreakpoint_{false};
-
-  /// Stores the CodeBlock and offset where in \p
-  /// processInstUnderDebuggerOpCode() we purposely keep breakpoint uninstalled
-  /// to reuse the Interpreter loop.
-  std::pair<CodeBlock *, uint32_t> breakpointToRestore_{nullptr, 0};
-
   /// What conditions the debugger needs to stop on exceptions.
   PauseOnThrowMode pauseOnThrowMode_{PauseOnThrowMode::None};
 
-  // When true, debugger is moving on after reporting an exception.
-  // This is used to ensure we don't report an exception to the user twice
-  // when pauseOnThrowMode_ is not None. The Interpreter can't distinguish
-  // between exceptions thrown in native functions vs. thrown by users
-  // when there's a native stack frame in the middle, so we need to account for
-  // that by setting this flag to not stop between a caught exception
-  // and its exception handler. This works because there should be no ability
-  // to throw a new exception between reporting it and stepping to its handler.
-  bool isUnwindingException_{false};
+  /// The values of the exceptions that were reported to the user, and that no
+  /// JavaScript code has caught since. This is used to not report an exception
+  /// again when it unwinds through native code into a JavaScript function: the
+  /// Interpreter can't distinguish it from one that the native code throws.
+  /// Native code can also catch an exception, and nothing tells the debugger
+  /// about that. So a value can stay here until no function is running any
+  /// more, but it doesn't affect exceptions with other values.
+  /// Different exceptions can have the same value, so it can be here twice. See
+  /// dz `01a2c5ad-ba63` for cases where this is not exact.
+  std::vector<PinnedHermesValue> unwindingExceptions_{};
+
+  /// The maximum size of unwindingExceptions_. It keeps values alive that
+  /// nothing else uses, so this limits the memory that they take. If there are
+  /// more, then the user can see the oldest one a second time.
+  static constexpr size_t kMaxUnwindingExceptions = 64;
 
   /// Whether the Debugger should pause after a script has loaded, before it
   /// begins executing.
@@ -212,7 +201,11 @@ class Debugger {
 
   /// The last location we were at before we resumed execution in mid-step.
   /// This is only valid if curStepMode_ is not None.
+  /// Its codeBlock is null if the module it belongs to has been unloaded since.
   InterpreterState preStepState_{};
+
+  /// Whether stopUsingJIT() was called.
+  bool stoppedUsingJIT_{false};
 
   // Whether an user has attached to any Inspector.
   // It is exposed to JS via a property %DebuggerInternal.isDebuggerAttached
@@ -298,6 +291,10 @@ class Debugger {
   }
 
   void setPauseOnThrowMode(PauseOnThrowMode mode) {
+    if (mode != PauseOnThrowMode::None)
+      stopUsingJIT();
+    else
+      unwindingExceptions_.clear();
     pauseOnThrowMode_ = mode;
   }
 
@@ -317,11 +314,40 @@ class Debugger {
     return isDebuggerAttached_;
   }
 
-  /// Signal to the debugger that we are done unwinding an exception.
-  /// This means that we can begin reporting exceptions to the user again
-  /// if the user has requested them.
-  void finishedUnwindingException() {
-    isUnwindingException_ = false;
+  /// Signal to the debugger that an exception with the given \p value is not
+  /// unwinding any more, because it has been caught.
+  /// This means that the next exception with this value is reported to the
+  /// user, if the user has requested it.
+  void finishedUnwindingException(HermesValue value) {
+    // Code that the user evaluates while an exception is reported can't affect
+    // that exception.
+    if (LLVM_UNLIKELY(!unwindingExceptions_.empty()) && !isDebugging_)
+      removeUnwindingException(value);
+  }
+
+  /// Signal to the debugger that an exception at \p state is not reported,
+  /// because there is a handler for it.
+  void willCatchException(const InterpreterState &state);
+
+  /// Signal to the debugger that compiled JavaScript throws a new exception
+  /// with the given \p value, so that its first caller in the interpreter
+  /// reports it.
+  void willThrowInCompiledCode(HermesValue value) {
+    // As in finishedUnwindingException().
+    if (LLVM_UNLIKELY(!unwindingExceptions_.empty()) && !isDebugging_)
+      removeAllUnwindingExceptions(value);
+  }
+
+  /// Signal to the debugger that no exceptions are unwinding, because no
+  /// function is running.
+  void finishedUnwindingAllExceptions() {
+    unwindingExceptions_.clear();
+  }
+
+  /// Mark the values that the debugger keeps alive.
+  void markRoots(RootAcceptor &acceptor) {
+    for (PinnedHermesValue &value : unwindingExceptions_)
+      acceptor.accept(value);
   }
 
   /// Request an async pause. This may be called from any thread, or a signal
@@ -405,7 +431,8 @@ class Debugger {
   void willExecuteModule(RuntimeModule *module, CodeBlock *codeBlock);
 
   /// Report to the debugger that the runtime will unload a RuntimeModule.
-  /// The debugger should unresolve breakpoints in that module.
+  /// The debugger should unresolve breakpoints in that module, and forget the
+  /// start of a step in progress if it is in that module.
   void willUnloadModule(RuntimeModule *module);
 
   /// Report to the debugger that the runtime will execute a codeBlock given by
@@ -434,9 +461,9 @@ class Debugger {
 
   /// Find the handler for an exception thrown at \p state.
   /// \return llvh::None if no handler is found, else return the state of the
-  /// handler and the offset of its frame.
-  llvh::Optional<std::pair<InterpreterState, uint32_t>> findCatchTarget(
-      const InterpreterState &state) const;
+  /// handler and its frame.
+  llvh::Optional<std::pair<InterpreterState, StackFrameIterator>>
+  findCatchTarget(const InterpreterState &state) const;
 
   /// Attempt to resolve the \p filenameId to a script ID based on the table.
   /// \return the ScriptID of the given filenameId.
@@ -447,21 +474,39 @@ class Debugger {
   /// any user installed breakpoint "Debugger" OpCode overrides.
   inst::OpCode getRealOpCode(CodeBlock *block, uint32_t offset) const;
 
-  /// Processes an instruction that had Debugger OpCode installed on top of it.
-  /// This is meant to be done after Interpreter encounters Debugger OpCode. It
-  /// differs from \p stepInstruction() in that this function will handle Ret.
-  /// Ret requires special logic in the case if it's returning to native code.
-  /// The Interpreter has special logic to exit out of the Interpreter if we're
-  /// returning to native code. But when \p stepFunction() is used, we have
-  /// recursive Interpreter loop and the expectation is to exit out of both.
-  /// This function will avoid using stepFunction() for Ret. It will instead
-  /// keep breakpoint uninstalled and re-use the same Interpreter loop.
-  /// \param[in,out] InterpreterState for where the Interpreter is currently at,
-  /// and gets filled with where Interpreter should resume executing
-  /// \return status after processing
+  /// Execute the instruction that has a Debugger OpCode installed on top of it,
+  /// or move past a debugger statement, after the Interpreter has run the
+  /// debugger for it. The instruction can't be a call or a return: this uses
+  /// \p stepFunction(), a recursive Interpreter loop, which can't enter or
+  /// leave a function of the outer loop.
+  /// \param[in,out] state where the Interpreter is currently at. It gets filled
+  /// with where the Interpreter should resume executing.
+  /// \return status after processing.
   ExecutionStatus processInstUnderDebuggerOpCode(InterpreterState &state);
 
  private:
+  /// \return the position of \p value in unwindingExceptions_, or its end.
+  std::vector<PinnedHermesValue>::iterator findUnwindingException(
+      HermesValue value);
+
+  /// Add \p value to unwindingExceptions_.
+  void addUnwindingException(HermesValue value);
+
+  /// Remove \p value from unwindingExceptions_ if it is there.
+  void removeUnwindingException(HermesValue value);
+
+  /// Remove all entries of `unwindingExceptions_` with the given \p value.
+  void removeAllUnwindingExceptions(HermesValue value);
+
+  /// Leave all functions to the interpreter from now on, because JIT code
+  /// supports nothing the debugger does. Call this before the debugger needs to
+  /// stop somewhere. It does not affect JIT code that is already running.
+  void stopUsingJIT();
+
+  /// Add a Step breakpoint to every function when it is entered, until the next
+  /// pause.
+  void pauseOnAllCodeBlocks();
+
   /// The primary debugger command loop.
   ExecutionStatus debuggerLoop(
       InterpreterState &state,
@@ -482,14 +527,6 @@ class Debugger {
   /// \return the location at which the breakpoint was installed.
   BreakpointLocation &installBreakpoint(CodeBlock *codeBlock, uint32_t offset);
 
-  /// Helper function to uninstall a breakpoint. Always use this function to
-  /// uninstall breakpoints. This takes care of the case when we purposely keep
-  /// breakpoint uninstalled in \p processInstUnderDebuggerOpCode().
-  void uninstallBreakpoint(
-      CodeBlock *codeBlock,
-      uint32_t offset,
-      hbc::opcode_atom_t opCode);
-
   /// Set a user breakpoint at \p offset in \p codeBlock.
   /// Increments the count at a breakpoint if it already exists.
   /// If the physical breakpoint isn't enabled yet, patches the debugger
@@ -498,25 +535,15 @@ class Debugger {
   void
   setUserBreakpoint(CodeBlock *codeBlock, uint32_t offset, BreakpointID id);
 
-  /// Should not be called directly except from \p setStepBreakpoint() or \p
-  /// setRestorationBreakpoint(). This function sets a non-user breakpoint at \p
-  /// offset in \p codeBlock. Increments the count at a breakpoint if it already
-  /// exists. If the physical breakpoint isn't enabled yet, patches the debugger
+  /// Set a Step breakpoint at \p offset in \p codeBlock.
+  /// Increments the count at a breakpoint if it already exists.
+  /// If the physical breakpoint isn't enabled yet, patches the debugger
   /// instruction in.
   /// The breakpoint is set to be a one-shot.
   /// If \p callStackDepth != 0, then the Interpreter should only
   /// break if the callStack is exactly \p callStackDepth frames long.
   /// If \p callStackDepth == 0, then the Step breakpoint should break
   /// regardless of the actual depth of the call stack.
-  /// /param isStepBreakpoint true if creating a Step breakpoint, false for
-  /// Restoration breakpoint.
-  void doSetNonUserBreakpoint(
-      CodeBlock *codeBlock,
-      uint32_t offset,
-      uint32_t callStackDepth,
-      bool isStepBreakpoint);
-
-  /// Set a stepping breakpoint at \p offset in \p codeBlock.
   void setStepBreakpoint(
       CodeBlock *codeBlock,
       uint32_t offset,
@@ -540,39 +567,26 @@ class Debugger {
   /// The breakpoint will clear on the next call to clearTempBreakpoints.
   void setEntryBreakpointForCodeBlock(CodeBlock *codeBlock);
 
-  /// Add a non-user breakpoint to the last interpreted function on the
+  /// Add a Step breakpoint to the last interpreted function on the
   /// call stack, at the next offset after the saved return address.
   /// This allows stepping out of the currently executing function.
-  /// \param forRestorationBreakpoint whether to create as a restoration
-  /// breakpoint or a Step breakpoint
-  void breakpointCaller(bool forRestorationBreakpoint);
+  /// If that function may be running JIT code, do the same for its caller. If
+  /// all callers are running JIT code, no breakpoint is hit, and the program
+  /// continues without stopping.
+  void breakpointCaller();
+
+  /// Do the same as \c breakpointCaller(), but for the caller of the function
+  /// in the frame \p frameIt instead of the current function.
+  void breakpointCaller(StackFrameIterator frameIt);
 
   /// Add a Step breakpoint at the exception handler for the current state.
+  /// If the function with the handler may be running JIT code, add one in its
+  /// caller too, see \c breakpointCaller().
   /// Does nothing if the exception is uncaught.
   void breakpointExceptionHandler(const InterpreterState &state);
 
-  /// Should not be called directly except from \p clearTempBreakpoints() or \p
-  /// clearRestorationBreakpoints(). This function clears all of the given type
-  /// of non-user breakpoint that have been set.
-  /// /param isStepBreakpoint true to clear Step breakpoints, false to clear
-  /// Restoration breakpoints.
-  void doClearNonUserBreakpoints(bool isStepBreakpoint);
-
   /// Clear all the Step and OnLoad breakpoints that have been set.
   void clearTempBreakpoints();
-
-  /// Set a Restoration breakpoint at \p offset in \p codeBlock.
-  void setRestorationBreakpoint(
-      CodeBlock *codeBlock,
-      uint32_t offset,
-      uint32_t callStackDepth);
-
-  /// Re-install any breakpoint stored by \p breakpointToRestore_.
-  /// \return true if there was a breakpoint to restore, false otherwise.
-  bool restoreBreakpointIfAny();
-
-  /// Clear all the Restoration breakpoints that have been set.
-  void clearRestorationBreakpoints();
 
   /// Steps a single instruction.
   /// Requires that the current instruction steps to somewhere else in the
@@ -634,6 +648,10 @@ class Debugger {
     return a.codeBlock == b.codeBlock && aLoc->statement == bLoc->statement &&
         a.offset != b.offset;
   }
+
+  /// \return whether the step in progress, which began at preStepState_, can
+  /// end at \p state.
+  bool canFinishStep(const InterpreterState &state) const;
 
   /// \return the source location of \p state, or None if \p state has no
   /// CodeBlock (as in a default-constructed InterpreterState) or its CodeBlock

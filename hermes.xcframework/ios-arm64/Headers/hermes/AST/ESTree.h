@@ -296,6 +296,15 @@ class FunctionLikeDecoration : public ScopeDecorationBase {
   /// This is used for lazy reparsing of the function.
   bool isMethodDefinition{false};
 
+  /// Whether `super` in this function is that of the function around it, as in
+  /// an arrow function. It is set for the generator function that has the body
+  /// of an async generator, see AsyncGenerator.cpp.
+  bool inheritsSuper{false};
+  /// Whether this is the ordinary function that the async generator transform
+  /// (AsyncGenerator.cpp) made from an async generator function. Async
+  /// generators that were not transformed, because they are lazy, don't set it.
+  bool isTransformedAsyncGenerator{false};
+
   /// Decorations attached to this function via Hermes.decorate(...) calls
   /// in typed mode. Each entry is a DecoratorNode wrapping the decoration
   /// expression (e.g. Hermes.builtin).
@@ -377,11 +386,13 @@ class BlockStatementDecoration : public ScopeDecorationBase {
   /// Whether this function contains an arrow function.
   /// Used for lazy compilation to populate the FunctionInfo.
   bool containsArrowFunctions = false;
-  /// Whether this function might contain an arrow function using arguments.
-  /// This will be used as a conservative estimate of whether a non-arrow
-  /// function needs to eagerly create and capture its Arguments object.
+  /// Whether this is an arrow function that might use `arguments` in its
+  /// parameters or its body, including the arrow functions nested in them.
+  /// This will be used as a conservative estimate of whether the nearest
+  /// enclosing non-arrow function needs to eagerly create and capture its
+  /// Arguments object.
   /// Used for lazy compilation to populate the FunctionInfo.
-  bool mayContainArrowFunctionsUsingArguments = false;
+  bool mayUseOuterArguments = false;
 };
 
 class StaticBlockDecoration : public ScopeDecorationBase {
@@ -395,6 +406,7 @@ class ForInStatementDecoration : public ScopeDecorationBase {};
 class ForOfStatementDecoration : public ScopeDecorationBase {};
 
 class CatchClauseDecoration : public ScopeDecorationBase {};
+class WithStatementDecoration : public ScopeDecorationBase {};
 
 class JSXDecoration {};
 class FlowDecoration {};
@@ -426,32 +438,22 @@ class ClassLikeDecoration : public ScopeDecorationBase {
 
 /// Identifiers keep track of which variable they have been resolved to,
 /// to avoid having to keep looking this up in a side table.
-/// Some identifiers may be marked "unresolvable", so the user must check
-/// prior to getting/setting the declaration itself.
 ///
-/// An identifier is unresolvable in the presence of `eval` or `with`,
-/// for example:
-/// ```
-/// function foo(a) {
-///   eval(a);
-///   return b;
-/// }
-/// ```
-/// in loose mode, results in `b` being unresovable due to the possible
-/// introduction of a local variable called `b` by the `eval` call.
-///
-/// Similarly we can use `with`:
+/// A `with` around a reference doesn't change the declaration, but the name can
+/// also be a property of the object:
 /// ```
 /// with (a) {
 ///   print(b);
 /// }
 /// ```
-/// in which case `b` is unresolvable because we don't know if `a` has a `b`
-/// property or not.
+/// `b` is resolved as if the `with` wasn't there, and marked as "behind" it.
 class IdentifierDecoration {
  private:
-  /// Unable to resolve due to presence of `eval` or `with`.
-  bool unresolvable_{false};
+  /// There is at least one `with` between this reference and the declaration it
+  /// resolves to, so the objects of those statements must be searched first.
+  bool behindWith_{false};
+  /// The node was created by the compiler, so it is not affected by `with`.
+  bool ignoresWith_{false};
 
  public:
   /// This decoration stores a pointer to the "resolved" identifier. However,
@@ -492,11 +494,17 @@ class IdentifierDecoration {
   /// has been recorded yet.
   void *decl_{nullptr};
 
-  bool isUnresolvable() const {
-    return unresolvable_;
+  bool isBehindWith() const {
+    return behindWith_;
   }
-  void setUnresolvable() {
-    unresolvable_ = true;
+  bool ignoresWith() const {
+    return ignoresWith_;
+  }
+  void setIgnoresWith() {
+    ignoresWith_ = true;
+  }
+  void setBehindWith() {
+    behindWith_ = true;
   }
 };
 
@@ -554,6 +562,10 @@ struct DecoratorTrait<ForOfStatementNode> {
 template <>
 struct DecoratorTrait<CatchClauseNode> {
   using Type = CatchClauseDecoration;
+};
+template <>
+struct DecoratorTrait<WithStatementNode> {
+  using Type = WithStatementDecoration;
 };
 template <>
 struct DecoratorTrait<ContinueStatementNode> {

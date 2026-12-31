@@ -22,7 +22,8 @@ namespace sema {
 #ifdef HERMES_ENABLE_DIRECT_BCGEN
 /// Maximum loop depth representable in HBC's 2-bit FunctionHeader::loopDepth
 /// bitfield. Verified against FUNC_HEADER_FIELDS via static_assert in
-/// lib/BCGen/HBC/BytecodeGenerator.cpp so SemContext has no HBC dependency.
+/// lib/BCGen/HBC/DirectBCGen/DirectFuncEmitter.cpp so SemContext has no HBC
+/// dependency.
 static constexpr uint8_t kMaxFunctionLoopDepth = 3;
 #endif
 
@@ -86,6 +87,10 @@ class Decl {
     ClassExprName,
     /// Name of a builtin function for typed mode compilation.
     TypedBuiltin,
+    /// The hidden variable holding the object of a `with` statement. It is the
+    /// only declaration in the scope of the statement, and is not in the
+    /// binding table.
+    WithObject,
 
     // ==== Private name declarations ===
     /// This name defines a field.
@@ -279,15 +284,33 @@ class LexicalScope {
   /// compilation for an eval.
   BindingTableScopePtrTy bindingTableScope{};
 
+  /// The innermost `with` scope enclosing this scope (possibly itself, possibly
+  /// in an enclosing function), or null.
+  LexicalScope *innermostWith{nullptr};
+
   /// Field to be used by any downstream users of LexicalScope.
   void *customData{nullptr};
+
+  /// \return the next `with` scope outside of this one, which must be a `with`
+  ///   scope, or null.
+  LexicalScope *getOuterWith() const {
+    assert(innermostWith == this && "not a with scope");
+    return parentScope->innermostWith;
+  }
+
+  /// \return the hidden declaration of the object of this `with` scope.
+  Decl *getWithObjectDecl() const {
+    assert(innermostWith == this && "not a with scope");
+    return decls.front();
+  }
 
   /// \param parentFunction must not be null.
   /// \param parentScope may be null.
   LexicalScope(FunctionInfo *parentFunction, LexicalScope *parentScope)
       : depth(parentScope ? parentScope->depth + 1 : 0),
         parentFunction(parentFunction),
-        parentScope(parentScope) {
+        parentScope(parentScope),
+        innermostWith(parentScope ? parentScope->innermostWith : nullptr) {
     assert(parentFunction && "lexical scope must be in a function");
   }
 
@@ -360,10 +383,13 @@ class FunctionInfo {
   /// Whether this function contains arrow functions.
   bool containsArrowFunctions = false;
 
-  /// This is a logical or of the \c usesArguments flags of all contained
-  /// arrow functions. This will be used as a conservative estimate of
-  /// whether a non-arrow function needs to eagerly create and capture its
+  /// Whether any contained arrow function uses "arguments", or might use it if
+  /// it hasn't been compiled yet. This will be used as a conservative estimate
+  /// of whether a non-arrow function needs to eagerly create and capture its
   /// Arguments object.
+  /// Before a lazy function is compiled, this is only set if it is an arrow
+  /// function, and includes its own uses of "arguments". It stays set when the
+  /// arrow function is compiled, but is not used for one.
   bool containsArrowFunctionsUsingArguments = false;
 
   /// Whether the function might execute the implicit 'undefined' return at the
@@ -379,21 +405,22 @@ class FunctionInfo {
   /// True if this function came from a static block node.
   bool isStaticBlock = false;
 
-#ifdef HERMES_ENABLE_DIRECT_BCGEN
+  /// True if this function initializes the instance or static elements of a
+  /// class. It contains the initializers of the fields, where "arguments" isn't
+  /// allowed, but not the static blocks, which have their own functions.
+  bool isElementsInit = false;
+
   /// True if this function contains any lazily parsed child function (directly
   /// or transitively within the same parse unit).
   bool hasLazyChildren = false;
 
-  /// True if this function uses constructs unsupported by Direct AST-to-HBC
-  /// compilation (generators or async functions) and therefore requires IR
-  /// fallback.
-  bool hasDirectBCUnsupported = false;
+  /// True if this function, or an arrow function in it that isn't lazy,
+  /// references `super`.
+  bool usesSuper : 1;
 
+#ifdef HERMES_ENABLE_DIRECT_BCGEN
   /// True if this function references `this` or `super`.
   bool usesThis = false;
-
-  /// True if this function references `super`.
-  bool usesSuper : 1;
 
   /// Maximum loop nesting depth within this function, saturated at
   /// kMaxFunctionLoopDepth before narrowing to uint8_t.
@@ -427,13 +454,8 @@ class FunctionInfo {
         strict(strict),
         customDirectives(customDirectives),
         arrow(isArrowFunctionExpression == FuncIsArrow::Yes),
-        constructorKind(consKind)
-#ifdef HERMES_ENABLE_DIRECT_BCGEN
-        ,
-        usesSuper(false)
-#endif
-  {
-  }
+        constructorKind(consKind),
+        usesSuper(false) {}
 
   /// Partial cloning constructor.
   /// Called only from ESTreeClone via prepareClonedFunction.
@@ -598,31 +620,29 @@ class SemContext {
   /// `nullptr` if no resolution has been recorded.
   Decl *getDeclarationDecl(ESTree::IdentifierNode *node);
 
-  /// \pre the identifier hasn't been marked "unresolvable".
   /// \return the declaration to which the identifier has been resolved,
   /// `nullptr` if no resolution has been recorded.
   Decl *getExpressionDecl(ESTree::IdentifierNode *node) {
     using ID = ESTree::IdentifierDecoration;
-    assert(
-        !node->isUnresolvable() &&
-        "Attempt to read decl for unresolvable identifier");
     return (node->declState_ & ID::BitHaveExpr) ? (Decl *)node->decl_ : nullptr;
   }
 
   /// Set the "expression decl" of the specified identifier node.
-  /// \pre the identifier hasn't been marked "unresolvable".
+  /// If \p decl is null, do nothing. The identifier must not have an
+  /// "expression decl" yet in that case.
   void setExpressionDecl(ESTree::IdentifierNode *node, Decl *decl);
 
   /// Set the "declaration decl" of the specified identifier node.
   void setDeclarationDecl(ESTree::IdentifierNode *node, Decl *decl);
 
-  /// Set a promoted "declaration decl" for the specified identifier node.
+  /// Set the declaration in the block for the identifier of a promoted
+  /// function. Its "declaration decl" is the one in the scope of the function.
   void setPromotedDecl(ESTree::IdentifierNode *node, Decl *decl) {
     promotedFunctionDecls_[node] = decl;
   }
 
-  /// \return a global "declaration decl" associated with a promoted function
-  /// identifier if one exists, else nullptr.
+  /// \return the declaration in the block if the identifier is that of a
+  /// promoted function, else nullptr.
   Decl *getPromotedDecl(ESTree::IdentifierNode *node) {
     if (auto it = promotedFunctionDecls_.find(node);
         it != promotedFunctionDecls_.end()) {
@@ -634,17 +654,6 @@ class SemContext {
   /// Clears all promoted declarations.
   void clearPromotedDecls() {
     promotedFunctionDecls_.clear();
-  }
-
-  /// Add a builtin declaration for later processing by FlowChecker.
-  void addBuiltinDeclaration(ESTree::FunctionDeclarationNode *decl) {
-    builtinDeclarations_.push_back(decl);
-  }
-
-  /// Get the list of builtin declarations.
-  llvh::ArrayRef<ESTree::FunctionDeclarationNode *> getBuiltinDeclarations()
-      const {
-    return builtinDeclarations_;
   }
 
   /// Set the "declaration decl" and the "expression decl" of the identifier
@@ -737,11 +746,6 @@ class SemContext {
 
   /// Storage for all variable declarations.
   std::deque<Decl> decls_{};
-
-  /// A list of function declarations with "builtin" directive that were
-  /// skipped during semantic resolution. FlowChecker needs to process these.
-  llvh::SmallVector<ESTree::FunctionDeclarationNode *, 2>
-      builtinDeclarations_{};
 
   /// This side table is used to associate a "declaration decl" with an
   /// ESTree::IdentifierNode, when the "declaration decl" and the

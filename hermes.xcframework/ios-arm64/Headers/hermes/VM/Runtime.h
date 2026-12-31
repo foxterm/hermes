@@ -30,6 +30,7 @@
 #include "hermes/VM/IdentifierTable.h"
 #include "hermes/VM/InternalProperty.h"
 #include "hermes/VM/InterpreterState.h"
+#include "hermes/VM/IntrinsicGetters.h"
 #include "hermes/VM/JIT/JIT.h"
 #include "hermes/VM/Predefined.h"
 #include "hermes/VM/Profiler.h"
@@ -44,6 +45,9 @@
 #include "hermes/VM/TimeLimitMonitor.h"
 #include "hermes/VM/TwineChar16.h"
 #include "hermes/VM/VMExperiments.h"
+#ifdef HERMESVM_PROFILER_OPCODE
+#include "hermes/Inst/Inst.h"
+#endif
 
 #include "llvh/ADT/DenseMap.h"
 #include "llvh/ADT/SmallVector.h"
@@ -73,7 +77,7 @@ class JSONEmitter;
 
 namespace inst {
 struct Inst;
-enum class OpCode : uint8_t;
+enum class OpCode : uint16_t;
 } // namespace inst
 
 namespace hbc {
@@ -173,8 +177,9 @@ class CrashTraceImpl {
   struct Record {
     /// Offset from start of bytecode file.
     uint32_t ipOffset;
-    /// Opcode of last executed instruction.
-    inst::OpCode opCode;
+    /// First byte of the last executed instruction. For an instruction in the
+    /// second level of opcodes this is the prefix.
+    uint8_t opCodeByte;
   };
 
  public:
@@ -186,7 +191,7 @@ class CrashTraceImpl {
       llvh::StringRef sourceHash);
 
   /// Add a record to the circular trace buffer.
-  void recordInst(uint32_t ipOffset, inst::OpCode opCode) {
+  void recordInst(uint32_t ipOffset, uint8_t opCodeByte) {
     static_assert(
         kTraceLength && (kTraceLength & (kTraceLength - 1)) == 0,
         "kTraceLength must be a power of 2");
@@ -194,7 +199,7 @@ class CrashTraceImpl {
     last_ = n;
     Record *p = trace_ + n;
     p->ipOffset = ipOffset;
-    p->opCode = opCode;
+    p->opCodeByte = opCodeByte;
   }
 
  private:
@@ -235,7 +240,7 @@ class CrashTraceNoop {
       llvh::StringRef sourceHash) {}
 
   /// Add a record to the circular trace buffer.
-  void recordInst(uint32_t ipOffset, inst::OpCode opCode) {}
+  void recordInst(uint32_t ipOffset, uint8_t opCodeByte) {}
 };
 
 #ifndef HERMESVM_CRASH_TRACE
@@ -524,7 +529,8 @@ class Runtime : public RuntimeBase, public HandleRootOwner {
   /// target object or symbol, it adds the target to a list that will point
   /// strongly at the target until ClearKeptObjects is called."
   /// \pre \p obj must hold an Object or non-registered Symbol.
-  ExecutionStatus addToKeptObjects(Handle<> obj);
+  /// \return EXCEPTION, with a RangeError, if the list can't grow.
+  LLVM_NODISCARD ExecutionStatus addToKeptObjects(Handle<> obj);
 
   /// ES2025 9.10 "ECMAScript implementations are
   /// expected to call ClearKeptObjects when a synchronous sequence of
@@ -646,6 +652,11 @@ class Runtime : public RuntimeBase, public HandleRootOwner {
   /// starting from the top-most one.
   inline llvh::iterator_range<ConstStackFrameIterator> getStackFrames() const;
 
+  /// Must be called before native code creates the frame of a function that it
+  /// calls. If no other function is running, tells the debugger that the last
+  /// exception has left them all.
+  inline void willCallFromNative();
+
   /// Dump information about all stack frames to \p OS.
   void dumpCallFrames(llvh::raw_ostream &OS);
 
@@ -738,6 +749,26 @@ class Runtime : public RuntimeBase, public HandleRootOwner {
     arrayFastPathParentCacheEpoch_ = parentCacheEpoch_;
   }
 
+  /// What is known about the objects involved in iterating arrays. Reset by
+  /// onWatchedObjectChanged() when one of the objects changes, except by a
+  /// write to an existing data property. These objects have
+  /// ClassFlags::watchedByRuntime.
+  struct ArrayIterationFacts {
+    /// Whether the facts below have been determined.
+    bool known{false};
+    /// `next` is an own data property of %ArrayIteratorPrototype% in
+    /// \c nextSlot.
+    bool haveNextSlot{false};
+    /// \c haveNextSlot is true, and [Symbol.iterator] is an own data property
+    /// of Array.prototype in \c valuesSlot.
+    bool haveMethodSlots{false};
+    /// Array iterators neither have nor inherit a `return` property.
+    bool noReturn{false};
+    SlotIndex valuesSlot{0};
+    SlotIndex nextSlot{0};
+  };
+  ArrayIterationFacts arrayIterationFacts{};
+
 #ifdef UNIT_TEST
   /// Unsafe function to use for testing the overflow mechanism. Sets the
   /// full counter.
@@ -766,6 +797,28 @@ class Runtime : public RuntimeBase, public HandleRootOwner {
   /// Iterate all AddPropertyCacheEntry in all RuntimeModules,
   /// and set their startClazz to nullptr, invalidating them.
   void invalidateAllAddCacheEntries();
+
+  /// Per IntrinsicGetterGroup: the full parent cache epoch at which the
+  /// group was last found valid, or 0. The group is valid while this
+  /// equals getFullParentCacheEpoch(), which starts at 1, so 0 never
+  /// matches. A plain array so that emitted code can read it.
+  uint64_t intrinsicGetterValidEpoch_[(size_t)IntrinsicGetterGroup::_count]{};
+
+  /// Per IntrinsicGetterGroup: the full parent cache epoch at which the
+  /// group was last revalidated, or 0. A group invalid at the epoch it was
+  /// checked is not revalidated again until the epoch moves.
+  uint64_t intrinsicGetterCheckedEpoch_[(size_t)IntrinsicGetterGroup::_count]{};
+
+  /// The number of intrinsic getter group revalidations so far; tests use
+  /// it to show that an invalid group is not revalidated on every read.
+  uint64_t intrinsicGetterRevalidations_ = 0;
+
+  /// Called by JSObject::updateClass() when an object marked with
+  /// ClassFlags::watchedByRuntime changes its HiddenClass or parent.
+  /// The new class is already installed, but property storage may not match it
+  /// yet, so implementations must only invalidate cached runtime state — never
+  /// allocate, trigger GC, invoke JS, or read properties from any object.
+  LLVM_ATTRIBUTE_NOINLINE void onWatchedObjectChanged();
 
   void printHeapStats(llvh::raw_ostream &os);
 
@@ -1010,10 +1063,10 @@ class Runtime : public RuntimeBase, public HandleRootOwner {
 
 #ifdef HERMESVM_PROFILER_OPCODE
   /// Track the frequency of each opcode in the interpreter.
-  uint32_t opcodeExecuteFrequency[256] = {0};
+  uint32_t opcodeExecuteFrequency[(size_t)inst::OpCode::_last] = {0};
 
   /// Track time spent of each opcode in the interpreter, in CPU cycles.
-  uint64_t timeSpent[256] = {0};
+  uint64_t timeSpent[(size_t)inst::OpCode::_last] = {0};
 
   /// Dump opcode stats to a stream.
   void dumpOpcodeStats(llvh::raw_ostream &os) const;
@@ -1554,7 +1607,9 @@ class Runtime : public RuntimeBase, public HandleRootOwner {
   /// It is a bits flag with each bit reserved for different clients
   /// defined by AsyncBreakReasonBits.
   /// This may be manipulated from multiple threads.
-  std::atomic<uint8_t> asyncBreakRequestFlag_{0};
+  /// JIT code reads it too. It is 32 bits wide because an arm64 byte load
+  /// can't encode its offset.
+  std::atomic<uint32_t> asyncBreakRequestFlag_{0};
 
 #if defined(HERMES_ENABLE_DEBUGGER)
   /// \return zero if no debugger async pause was requested, the old nonzero
@@ -1609,7 +1664,7 @@ class Runtime : public RuntimeBase, public HandleRootOwner {
   uint8_t testAndClearAsyncBreakRequest(uint8_t reasonBits) {
     /// Note that while the triggerTimeoutAsyncBreak() function may be called
     /// from any thread, this one may only be called from within the Interpreter
-    /// loop.
+    /// loop or from JIT code.
     uint8_t flag = asyncBreakRequestFlag_.load(std::memory_order_relaxed);
     if (LLVM_LIKELY((flag & (uint8_t)reasonBits) == 0)) {
       // Fast path.
@@ -1622,6 +1677,13 @@ class Runtime : public RuntimeBase, public HandleRootOwner {
     return oldFlag;
   }
 
+  /// Request the interpreter loop to take an asynchronous break
+  /// at a convenient point.
+  void triggerAsyncBreak(AsyncBreakReasonBits reason) {
+    asyncBreakRequestFlag_.fetch_or((uint8_t)reason, std::memory_order_relaxed);
+  }
+
+ public:
   /// \return whether timeout async break was requested or not. Clear the
   /// timeout request bit afterward.
   bool testAndClearTimeoutAsyncBreakRequest() {
@@ -1631,12 +1693,6 @@ class Runtime : public RuntimeBase, public HandleRootOwner {
         | test_and_clear_wasm_host_timeout()
 #endif
         ;
-  }
-
-  /// Request the interpreter loop to take an asynchronous break
-  /// at a convenient point.
-  void triggerAsyncBreak(AsyncBreakReasonBits reason) {
-    asyncBreakRequestFlag_.fetch_or((uint8_t)reason, std::memory_order_relaxed);
   }
 
   /// Notify runtime execution has timeout.
@@ -2028,6 +2084,7 @@ class ScopedNativeCallFrame {
       HermesValue newTarget,
       HermesValue thisArg)
       : runtime_(runtime), savedSP_(runtime.getStackPointer()) {
+    runtime.willCallFromNative();
 #ifndef HERMES_CHECK_NATIVE_STACK
     runtime.overflowGuard_.callDepth++;
 #endif
@@ -2473,6 +2530,14 @@ inline llvh::iterator_range<ConstStackFrameIterator> Runtime::getStackFrames()
       ConstStackFrameIterator{getCurrentFrame()},
       ConstStackFrameIterator{toPHV(registerStackStart)}};
 };
+
+inline void Runtime::willCallFromNative() {
+#ifdef HERMES_ENABLE_DEBUGGER
+  auto frames = getStackFrames();
+  if (frames.begin() == frames.end())
+    debugger_.finishedUnwindingAllExceptions();
+#endif
+}
 
 inline StackOverflowGuard Runtime::getOverflowGuardForRegex() {
 #ifdef HERMES_CHECK_NATIVE_STACK
